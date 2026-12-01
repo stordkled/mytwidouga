@@ -11,6 +11,8 @@ const pages = require('../lib/pages');
 const {
     TYPES,
     RATE_LIMIT_MAX,
+    MAX_BODY_BYTES,
+    MAX_MESSAGE,
     DEFAULT_FORWARD_TO,
     DEFAULT_FROM,
     RESEND_URL,
@@ -323,6 +325,29 @@ test('the post handler validates content type and renders the HTML form', async 
     assert.match(rejected.body, /name="message"/);
 });
 
+test('a long URL-encoded message within the field limit is stored', async () => {
+    const message = 'あ'.repeat(4000);
+    const body = new URLSearchParams(fields({ message, type: 'other', email: 'long@example.com' })).toString();
+    assert.ok(Buffer.byteLength(body) > 32 * 1024);
+    assert.ok(Buffer.byteLength(body) <= MAX_BODY_BYTES);
+    const { svc, store } = service();
+    const res = fakeRes();
+    await svc.handlePost(postReq(body, { 'content-type': 'application/x-www-form-urlencoded' }), res, { html: true });
+    assert.equal(res.statusCode, 303, res.body);
+    assert.equal(readLines(store.file)[0].message, message);
+    assert.equal(message.length <= MAX_MESSAGE, true);
+});
+
+test('a body past the encoded-field cap returns 413 without dropping the response', async () => {
+    const { svc } = service();
+    const body = `message=${'a'.repeat(MAX_BODY_BYTES + 1024)}`;
+    const res = fakeRes();
+    await svc.handlePost(postReq(body, { 'content-type': 'application/x-www-form-urlencoded' }), res, { html: true });
+    assert.equal(res.statusCode, 413);
+    assert.match(res.body, /too large/i);
+    assert.match(res.body, /name="message"/);
+});
+
 function freePort() {
     return new Promise((resolve, reject) => {
         const probe = net.createServer();
@@ -451,4 +476,46 @@ test('the HTTP endpoints render the pages and enforce the form rules', async (t)
     assert.equal(saved[0].email, 'form@example.com');
     assert.equal(saved.some((row) => row.email === 'over@example.com'), false);
     assert.equal(fs.readFileSync(store.file, 'utf8').includes(DEFAULT_FORWARD_TO), false);
+});
+
+test('the live form accepts a long encoded message and answers 413 for a larger body', async (t) => {
+    const store = tempStore();
+    const port = await freePort();
+    const env = { ...process.env, PORT: String(port), CONTACT_STORE: store.file };
+    for (const key of ['BASIC_AUTH_USER', 'BASIC_AUTH_PASS', 'TRUST_PROXY', 'RESEND_API_KEY', 'CONTACT_FORWARD_TO', 'CONTACT_FROM']) {
+        delete env[key];
+    }
+    const child = spawn(process.execPath, ['server.js'], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    t.after(() => child.kill());
+    await new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('server did not start')), 15000);
+        child.stdout.on('data', (chunk) => {
+            if (String(chunk).includes('Local:')) {
+                clearTimeout(timer);
+                resolve();
+            }
+        });
+        child.once('exit', (code) => {
+            clearTimeout(timer);
+            reject(new Error(`server exited with ${code}`));
+        });
+    });
+
+    const message = 'あ'.repeat(4000);
+    const encoded = new URLSearchParams(fields({ message, type: 'dmca', email: 'long@example.com' })).toString();
+    assert.ok(Buffer.byteLength(encoded) > 32 * 1024);
+    const posted = await request(port, 'POST', '/contact', {
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: encoded,
+    });
+    assert.equal(posted.status, 303);
+    assert.equal(readLines(store.file)[0].message, message);
+
+    const tooBig = await request(port, 'POST', '/contact', {
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: `message=${'a'.repeat(MAX_BODY_BYTES)}`,
+    });
+    assert.equal(tooBig.status, 413);
+    assert.match(tooBig.body, /too large/i);
+    assert.equal(readLines(store.file).length, 1);
 });
