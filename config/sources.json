@@ -15,6 +15,7 @@
   "sources": {
     "twivideo": {
       "hidden": true,
+      "enabled": false,
       "bases": ["https://twivideo.net"],
       "startOffsetSec": 0
     },
@@ -33,6 +34,7 @@
       "startOffsetSec": 0
     },
     "pornhub": {
+      "enabled": false,
       "bases": [
         "https://www.pornhub.com",
         "https://jp.pornhub.com",
@@ -41,6 +43,7 @@
       "startOffsetSec": 5
     },
     "tokyomotion": {
+      "enabled": false,
       "bases": ["https://www.tokyomotion.net"],
       "startOffsetSec": 0
     },

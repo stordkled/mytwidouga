@@ -42,10 +42,10 @@
     }
 
     // The source a page opens on. The one this browser saved, if it is still
-    // offered; otherwise Pornhub; otherwise the first offered one (85po in
-    // the registry order). A saved id the server no longer has (a removed
-    // source) or a hidden one falls through to the default instead of failing.
-    const DEFAULT_SOURCE_ID = 'pornhub';
+    // offered; otherwise 85po; otherwise the first offered one. A saved id
+    // the server no longer has (a removed source) or a hidden one falls
+    // through to the default instead of failing.
+    const DEFAULT_SOURCE_ID = '85po';
 
     function initialSource(offered, savedId) {
         const list = offered || [];
@@ -262,6 +262,132 @@
     function preloadLevel(offset) {
         if (offset === 1) return 'auto';
         return offset === 2 ? 'metadata' : 'none';
+    }
+
+    // ---- Direct prebuffer (85po MP4, no relay) ----------------------------
+    // The next few cards of a direct file are fetched only far enough to
+    // start instantly. The byte budget is "about N seconds": bitrate from
+    // duration and Content-Length when both are known, otherwise a default.
+    // Save-Data and slow connections skip that fetch and load metadata for
+    // the single next card. See src/direct-prebuffer.js for the browser cap
+    // and its tradeoffs. This does not apply to relayed or HLS media.
+    const DIRECT_PREBUFFER_AHEAD = 3;
+    const DIRECT_PREBUFFER_SECONDS = 10;
+    const DIRECT_PREBUFFER_DWELL_MS = 3000;
+    const DIRECT_PREBUFFER_BITRATE = 1500000;
+    const DIRECT_PREBUFFER_HEADER_BYTES = 64 * 1024;
+
+    function connectionConstrained(conn) {
+        if (!conn || typeof conn !== 'object') return false;
+        if (conn.saveData === true) return true;
+        const type = String(conn.effectiveType || '').toLowerCase();
+        return type === 'slow-2g' || type === '2g' || type === '3g';
+    }
+
+    function parseClock(value) {
+        if (typeof value === 'number') return Number.isFinite(value) && value > 0 ? value : 0;
+        if (value == null) return 0;
+        const parts = String(value).trim().split(':').map((part) => Number(part));
+        if (parts.length < 2 || parts.length > 3 || parts.some((part) => !Number.isFinite(part) || part < 0)) return 0;
+        if (parts.length === 2) return parts[0] * 60 + parts[1];
+        return parts[0] * 3600 + parts[1] * 60 + parts[2];
+    }
+
+    function directPrebufferEligible({ sourceId, playback, hls, needsProxy }) {
+        if (sourceId !== '85po') return false;
+        if (hls || needsProxy) return false;
+        if (!playback || !playback.url) return false;
+        if (playback.kind === 'hls' || playback.kind === 'embed') return false;
+        return true;
+    }
+
+    function byteBudgetForSeconds({ durationSec, contentLength, capSeconds, defaultBitrate, headerBytes } = {}) {
+        const cap = Number(capSeconds);
+        if (!(cap > 0)) return 0;
+        const header = headerBytes == null ? DIRECT_PREBUFFER_HEADER_BYTES : headerBytes;
+        const bitrate = durationSec > 0 && contentLength > 0
+            ? (contentLength * 8) / durationSec
+            : (defaultBitrate > 0 ? defaultBitrate : DIRECT_PREBUFFER_BITRATE);
+        let bytes = Math.ceil((bitrate / 8) * cap) + (header > 0 ? header : 0);
+        if (contentLength > 0) bytes = Math.min(bytes, contentLength);
+        return Math.max(1, Math.floor(bytes));
+    }
+
+    function bufferedRanges(buffered) {
+        if (!buffered) return [];
+        if (Array.isArray(buffered)) return buffered.filter((range) => Array.isArray(range) && range.length >= 2);
+        const count = Number(buffered.length) || 0;
+        const ranges = [];
+        for (let i = 0; i < count; i += 1) ranges.push([buffered.start(i), buffered.end(i)]);
+        return ranges;
+    }
+
+    // Seconds of media already buffered at or after currentTime.
+    function bufferedAheadSeconds(buffered, currentTime) {
+        const at = Number.isFinite(currentTime) ? currentTime : 0;
+        let ahead = 0;
+        for (const [start, end] of bufferedRanges(buffered)) {
+            if (!(end > start) || end <= at) continue;
+            ahead += end - Math.max(start, at);
+        }
+        return ahead;
+    }
+
+    function capReached(buffered, currentTime, capSeconds) {
+        if (!(capSeconds > 0)) return false;
+        return bufferedAheadSeconds(buffered, currentTime) >= capSeconds;
+    }
+
+    // 'full' after the viewer has stayed, 'cap' until then, 'metadata' on a
+    // slow link, 'cancel' for a card the swipe left outside the window.
+    function directPrebufferDecision({ currentIndex, total, dwellMs, constrained, previousIndex } = {}) {
+        const index = Number.isInteger(currentIndex) && currentIndex >= 0 ? currentIndex : 0;
+        const count = Number.isInteger(total) && total > 0 ? total : 0;
+        const slow = Boolean(constrained);
+        const aheadCount = slow ? 1 : DIRECT_PREBUFFER_AHEAD;
+        const ahead = [];
+        for (let offset = 1; offset <= aheadCount; offset += 1) {
+            const next = index + offset;
+            if (next >= count) break;
+            ahead.push(next);
+        }
+        const actions = [];
+        if (previousIndex != null && previousIndex !== index && !ahead.includes(previousIndex)) {
+            actions.push({ index: previousIndex, action: 'cancel' });
+        }
+        let currentAction = 'full';
+        if (!slow) currentAction = dwellMs >= DIRECT_PREBUFFER_DWELL_MS ? 'full' : 'cap';
+        if (index < count) actions.push({ index, action: currentAction });
+        ahead.forEach((next) => {
+            actions.push({ index: next, action: slow ? 'metadata' : 'cap' });
+        });
+        return {
+            ahead: ahead.length,
+            capSeconds: slow ? 0 : DIRECT_PREBUFFER_SECONDS,
+            metadataOnly: slow,
+            actions,
+        };
+    }
+
+    // Blob URL already sitting on this element for the same file. Playing it
+    // uses the capped buffer instead of opening the full URL again.
+    function warmDirectSrc(slot, mediaSrc) {
+        if (!slot || slot.promoted || !slot.blobUrl) return null;
+        if (!mediaSrc || mediaSrc !== slot.blobUrl) return null;
+        return slot.blobUrl;
+    }
+
+    function suspendIfOverCap(media, capSeconds) {
+        if (!media || (media.dataset && media.dataset.prebufferFull === '1')) return false;
+        if (!capReached(media.buffered, media.currentTime, capSeconds)) return false;
+        media.preload = 'none';
+        return true;
+    }
+
+    function resumeFullBuffer(media) {
+        if (!media) return;
+        if (media.dataset) media.dataset.prebufferFull = '1';
+        media.preload = 'auto';
     }
 
     // Cards built at once; the rest follow after the first video starts, so
@@ -963,6 +1089,21 @@
         PRELOAD_AHEAD,
         keepWarm,
         preloadLevel,
+        DIRECT_PREBUFFER_AHEAD,
+        DIRECT_PREBUFFER_SECONDS,
+        DIRECT_PREBUFFER_DWELL_MS,
+        DIRECT_PREBUFFER_BITRATE,
+        DIRECT_PREBUFFER_HEADER_BYTES,
+        connectionConstrained,
+        parseClock,
+        directPrebufferEligible,
+        byteBudgetForSeconds,
+        bufferedAheadSeconds,
+        capReached,
+        directPrebufferDecision,
+        warmDirectSrc,
+        suspendIfOverCap,
+        resumeFullBuffer,
         INITIAL_CARDS,
         isBootUrl,
         bootRequestUrl,

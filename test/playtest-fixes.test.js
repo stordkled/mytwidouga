@@ -3,6 +3,10 @@
 // (see disabled-sources.test.js).
 process.env.SOURCE_ENABLED_TWIKEEP = '1';
 process.env.SOURCE_ENABLED_TWIHOZON = '1';
+// Shipped config also disables these. Turn them back on so failure-hiding
+// and ranking tests still exercise the adapters.
+process.env.SOURCE_ENABLED_PORNHUB = '1';
+process.env.SOURCE_ENABLED_TOKYOMOTION = '1';
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -230,33 +234,34 @@ test('every source hidden: the bar offers all of them, whichever one is current'
     assert.deepEqual(Logic.barSources(onlyCurrentShown, 'pornhub').map((source) => source.id), ['pornhub', 'twikeep']);
 });
 
-test('a browser with no saved source, or a removed/hidden one, opens on Pornhub', () => {
+test('a browser with no saved source, or a removed/hidden one, opens on 85po', () => {
     const offered = Logic.barSources(SOURCES, undefined);
-    assert.equal(Logic.DEFAULT_SOURCE_ID, 'pornhub');
-    assert.equal(Logic.initialSource(offered, null).id, 'pornhub', 'empty localStorage');
-    assert.equal(Logic.initialSource(offered, undefined).id, 'pornhub');
-    assert.equal(Logic.initialSource(offered, '').id, 'pornhub');
-    assert.equal(Logic.initialSource(offered, 'removed-source').id, 'pornhub', 'a source the server no longer has');
-    assert.equal(Logic.initialSource(offered, 'missav').id, 'pornhub', 'the removed MissAV');
-    assert.equal(Logic.initialSource(offered, 'twivideo').id, 'pornhub', 'a config-hidden source');
+    assert.equal(Logic.DEFAULT_SOURCE_ID, '85po');
+    assert.equal(Logic.initialSource(offered, null).id, '85po', 'empty localStorage');
+    assert.equal(Logic.initialSource(offered, undefined).id, '85po');
+    assert.equal(Logic.initialSource(offered, '').id, '85po');
+    assert.equal(Logic.initialSource(offered, 'removed-source').id, '85po', 'a source the server no longer has');
+    assert.equal(Logic.initialSource(offered, 'missav').id, '85po', 'the removed MissAV');
+    assert.equal(Logic.initialSource(offered, 'twivideo').id, '85po', 'a config-hidden source');
     assert.equal(Logic.initialSource(offered, 'twikeep').id, 'twikeep', 'a saved, offered source is kept');
-    assert.equal(Logic.initialSource(offered, '85po').id, '85po');
+    assert.equal(Logic.initialSource(offered, 'pornhub').id, 'pornhub', 'a saved, offered source is kept');
     const pornhubDown = Logic.barSources(SOURCES.map((source) => (
         source.id === 'pornhub' ? { ...source, hidden: true } : source
     )), undefined);
-    assert.equal(Logic.initialSource(pornhubDown, null).id, '85po', 'next in order while Pornhub is hidden');
-    // Even if a list arrives in another order, the default is still Pornhub.
-    const shuffled = [SOURCES[3], SOURCES[1], SOURCES[0]];
-    assert.equal(Logic.initialSource(shuffled, null).id, 'pornhub');
+    assert.equal(Logic.initialSource(pornhubDown, null).id, '85po', '85po stays the default while Pornhub is hidden');
+    // Even if a list arrives in another order, the default is still 85po.
+    const shuffled = [SOURCES[3], SOURCES[0], SOURCES[1]];
+    assert.equal(Logic.initialSource(shuffled, null).id, '85po');
     assert.equal(Logic.initialSource([], null), null);
     assert.equal(Logic.initialSource(null, null), null);
 
-    // The registry's first offered source is Pornhub too, then 85po.
+    // With the adapters enabled for this file, the registry still starts
+    // Pornhub, 85po. A browser with nothing saved opens on 85po anyway.
     sources.resetFailures();
     const offeredByServer = Logic.barSources(sources.list(), undefined);
     assert.equal(offeredByServer[0].id, 'pornhub');
     assert.equal(offeredByServer[1].id, '85po');
-    assert.equal(Logic.initialSource(offeredByServer, null).id, 'pornhub');
+    assert.equal(Logic.initialSource(offeredByServer, null).id, '85po');
 
     const main = fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8');
     assert.match(main, /selectSource\(Logic\.initialSource\(visibleSources\(\), saved\), false\)/);

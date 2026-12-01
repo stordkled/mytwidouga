@@ -113,7 +113,7 @@ async function handle(req, res) {
     }
 
     if (url.pathname === '/api/sources') {
-        sendJson(res, 200, { sources: sources.list(), playback: sources.playbackConfig() });
+        sendJson(res, 200, { sources: sources.publicList(), playback: sources.playbackConfig() });
         return;
     }
 

@@ -2,6 +2,8 @@
 // the shipped config disables (see disabled-sources.test.js).
 process.env.SOURCE_ENABLED_TWIKEEP = '1';
 process.env.SOURCE_ENABLED_TWIHOZON = '1';
+process.env.SOURCE_ENABLED_PORNHUB = '1';
+process.env.SOURCE_ENABLED_TOKYOMOTION = '1';
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -91,11 +93,13 @@ test('a source hidden in config is left out of the switcher until an env overrid
     assert.equal(hidden.tokyomotion, false);
 
     process.env.SOURCE_HIDDEN_TWIVIDEO = '0';
+    process.env.SOURCE_ENABLED_TWIVIDEO = '1';
     try {
         assert.equal(mirrors.hiddenFor('twivideo'), false);
         assert.equal(sources.list().find((source) => source.id === 'twivideo').hidden, false);
     } finally {
         delete process.env.SOURCE_HIDDEN_TWIVIDEO;
+        delete process.env.SOURCE_ENABLED_TWIVIDEO;
     }
     assert.equal(sources.list().find((source) => source.id === 'twivideo').hidden, true);
 });
