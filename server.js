@@ -9,6 +9,10 @@ const { staticPath } = require('./lib/static');
 const { createAccessControl } = require('./lib/auth');
 const { createTimingLog } = require('./src/feed-logic');
 const { servePornhubEmbed } = require('./lib/pornhub-embed');
+const { createContactService } = require('./lib/contact');
+const pages = require('./lib/pages');
+
+const contact = createContactService();
 
 const PORT = process.env.PORT || 3000;
 const access = createAccessControl();
@@ -165,6 +169,30 @@ async function handle(req, res) {
         } catch (err) {
             sendJson(res, err.status || 502, { ok: false, error: err.message });
         }
+        return;
+    }
+
+    if ((url.pathname === '/legal' || url.pathname === '/contact') && (req.method === 'GET' || req.method === 'HEAD')) {
+        const html = url.pathname === '/legal'
+            ? pages.legalPage()
+            : pages.contactPage({ sent: url.searchParams.get('sent') === '1' });
+        contact.sendHtml(res, 200, req.method === 'HEAD' ? '' : html);
+        return;
+    }
+
+    if (req.method === 'POST' && (url.pathname === '/contact' || url.pathname === '/api/contact')) {
+        await contact.handlePost(req, res, { html: url.pathname === '/contact' });
+        return;
+    }
+
+    if (url.pathname === '/legal' || url.pathname === '/contact' || url.pathname === '/api/contact') {
+        const allow = url.pathname === '/legal' ? 'GET, HEAD' : (url.pathname === '/api/contact' ? 'POST' : 'GET, HEAD, POST');
+        res.writeHead(405, {
+            Allow: allow,
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Cache-Control': 'no-store',
+        });
+        res.end('Method Not Allowed');
         return;
     }
 

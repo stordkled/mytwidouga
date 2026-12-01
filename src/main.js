@@ -240,7 +240,11 @@ function selectSource(source, remember) {
 }
 
 function renderSourceBar() {
+    // Legal / Contact stay in the header. They are links, not swipe targets,
+    // and replaceChildren would otherwise drop them on every source render.
+    const legalNav = sourceBar.querySelector('.site-footer');
     sourceBar.replaceChildren();
+    if (legalNav) sourceBar.appendChild(legalNav);
     visibleSources().forEach((source) => {
         const active = !bookmarkMode && source.id === currentSource.id;
         const button = document.createElement('button');

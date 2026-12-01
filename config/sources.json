@@ -26,6 +26,7 @@
       "startOffsetSec": 0
     },
     "85po": {
+      "enabled": false,
       "bases": [
         "https://www.85po.com",
         "https://www.85po.net",
@@ -34,7 +35,6 @@
       "startOffsetSec": 0
     },
     "pornhub": {
-      "enabled": false,
       "bases": [
         "https://www.pornhub.com",
         "https://jp.pornhub.com",

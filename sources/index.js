@@ -10,8 +10,9 @@ const { resolveCacheTtl } = require('../src/feed-logic');
 // Register a source by adding its module here. The file must export the
 // fields documented in the README section "Adding a source".
 // The order is the switcher order and the automatic fallback order. A
-// browser with nothing saved opens on 85po (DEFAULT_SOURCE_ID in
-// src/feed-logic.js). Sources with "enabled": false stay registered.
+// browser with nothing saved prefers 85po (DEFAULT_SOURCE_ID in
+// src/feed-logic.js); when that source is disabled, the first offered
+// source is used. Sources with "enabled": false stay registered.
 const adapters = [
     require('./pornhub'),
     require('./85po'),
