@@ -277,7 +277,7 @@ test('the relay sends headers before the first body byte and reports the time', 
 test('main.js keeps preloads, learns the ladder and does not wait for the poster probe', () => {
     const main = read('src', 'main.js');
     assert.match(main, /holdsWarmMedia\(card, mode, playback\)/, 'a preload is adopted, not thrown away');
-    assert.match(main, /otherIndex !== index && !isWarmAhead\(other, otherIndex, index\)/);
+    assert.match(main, /if \(!isWarmAhead\(other, otherIndex, index\)\) stopCard\(other\);\s*else pauseRetainedCard\(other\);/);
     assert.match(main, /ladderMemory\.set\(sourceId, ladderKind\(\), mode\)/);
     assert.match(main, /ladderMemory\.forget\(sourceId, ladderKind\(\)\)/);
     assert.doesNotMatch(main, /await ensureThumbMode/);

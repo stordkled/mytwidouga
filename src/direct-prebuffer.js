@@ -249,6 +249,9 @@
                         const info = await describe(action.index);
                         if (token !== generation || !info || !info.url) return;
                         const resumeAt = Number(media.currentTime) || 0;
+                        // Captured before src changes. An explicit pause must
+                        // survive the handoff to the full file.
+                        const wasPaused = Boolean(media.paused);
                         existing.promoted = true;
                         existing.action = 'full';
                         const blobUrl = existing.blobUrl;
@@ -258,8 +261,10 @@
                             if (resumeAt > 0.25) {
                                 try { media.currentTime = resumeAt; } catch { /* not seekable yet */ }
                             }
-                            const pending = media.play && media.play();
-                            if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+                            if (!wasPaused && typeof media.play === 'function') {
+                                const pending = media.play();
+                                if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+                            }
                             if (revokeObjectURL && existing.blobUrl) {
                                 revokeObjectURL(existing.blobUrl);
                                 existing.blobUrl = null;
@@ -288,6 +293,11 @@
                     if (existing && existing.blobUrl) finish(existing);
                     return;
                 }
+                // This card is off screen but its buffer stays. If it was the
+                // one just playing (a backward swipe), pause it so it does
+                // not keep running beside the new card.
+                const held = mediaAt(action.index);
+                if (held && !held.paused && typeof held.pause === 'function') held.pause();
                 const stamp = stampOf(action.index);
                 const info = await describe(action.index);
                 if (token !== generation || stamp !== stampOf(action.index)) return;

@@ -111,11 +111,13 @@ function fakeMedia() {
         error: null,
         dataset: {},
         played: 0,
+        pauseCalls: 0,
         loaded: 0,
         getAttribute(name) { return name === 'src' ? this.src : null; },
         removeAttribute(name) { if (name === 'src') this.src = ''; },
         load() { this.loaded += 1; this.src = ''; },
-        play() { this.played += 1; return Promise.resolve(); },
+        pause() { this.paused = true; this.pauseCalls += 1; },
+        play() { this.paused = false; this.played += 1; return Promise.resolve(); },
         addEventListener(type, fn, options = {}) {
             listeners.set(type, fn);
             this.once = options.once;
@@ -190,6 +192,7 @@ test('staying 3s promotes the current blob to the full URL and leaves the others
     await sync(Logic.directPrebufferDecision({ currentIndex: 0, total: 8, dwellMs: 0, constrained: false }), 0);
     const before = calls.length;
     medias[1].currentTime = 4;
+    medias[1].paused = false;
     const blob = medias[1].src;
     await sync(Logic.directPrebufferDecision({
         currentIndex: 1, total: 8, dwellMs: 3000, constrained: false, previousIndex: 0,
@@ -200,11 +203,41 @@ test('staying 3s promotes the current blob to the full URL and leaves the others
     medias[1].emit('loadedmetadata');
     assert.equal(medias[1].currentTime, 4);
     assert.equal(medias[1].played, 1);
+    assert.equal(medias[1].paused, false);
     assert.deepEqual(revoked, [blob]);
     // Cards 2 and 3 were already capped and stay that way: no second full-file fetch.
     assert.ok(calls.slice(before).every((call) => !call.url.endsWith('/2.mp4') && !call.url.endsWith('/3.mp4')));
     assert.match(medias[2].src, /^blob:/);
     assert.match(medias[3].src, /^blob:/);
+});
+
+test('a paused card stays paused when its blob is promoted to the full URL', async () => {
+    const { medias, sync } = harness(0);
+    await sync(Logic.directPrebufferDecision({ currentIndex: 0, total: 8, dwellMs: 0, constrained: false }), 0);
+    medias[1].paused = true;
+    medias[1].currentTime = 4;
+    await sync(Logic.directPrebufferDecision({
+        currentIndex: 1, total: 8, dwellMs: 3000, constrained: false, previousIndex: 0,
+    }), 1);
+    medias[1].emit('loadedmetadata');
+    assert.equal(medias[1].src, 'https://cdn.example/1.mp4');
+    assert.equal(medias[1].currentTime, 4);
+    assert.equal(medias[1].played, 0);
+    assert.equal(medias[1].paused, true);
+});
+
+test('swiping back pauses the card that was playing and keeps its buffer', async () => {
+    const { medias, sync } = harness(0);
+    await sync(Logic.directPrebufferDecision({ currentIndex: 1, total: 8, dwellMs: 0, constrained: false }), 1);
+    const blob = medias[2].src;
+    medias[2].paused = false;
+    medias[2].pauseCalls = 0;
+    await sync(Logic.directPrebufferDecision({
+        currentIndex: 1, total: 8, dwellMs: 0, constrained: false, previousIndex: 2,
+    }), 1);
+    assert.equal(medias[2].paused, true);
+    assert.equal(medias[2].pauseCalls, 1);
+    assert.equal(medias[2].src, blob);
 });
 
 test('swiping away aborts the capped download of the card that was left', async () => {
@@ -253,6 +286,7 @@ test('main.js starts the direct cap with the feed and keeps the Pornhub offset',
     assert.match(main, /if \(directFeedActive\(\)\) \{\n\s+primeDirectPrebuffer\(index\);\n\s+return;\n\s+\}/);
     assert.match(main, /sourceId === 'pornhub' && offset > 0/);
     assert.match(main, /holdsWarmMedia\(card, mode, playback\)/);
+    assert.match(main, /else pauseRetainedCard\(other\)/);
     const page = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
     assert.match(page, /\/src\/direct-prebuffer\.js/);
 });

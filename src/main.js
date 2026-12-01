@@ -1512,7 +1512,9 @@ async function playCard(index) {
     primeDirectPrebuffer(index);
     try {
         videoFeed.querySelectorAll('.video-card').forEach((other, otherIndex) => {
-            if (otherIndex !== index && !isWarmAhead(other, otherIndex, index)) stopCard(other);
+            if (otherIndex === index) return;
+            if (!isWarmAhead(other, otherIndex, index)) stopCard(other);
+            else pauseRetainedCard(other);
         });
     } finally {
         syncPlay = false;
@@ -1616,6 +1618,13 @@ async function playCard(index) {
     skipAfter(card, index, attempt, 'この動画を再生できませんでした。次へ進みます');
 }
 
+// Keep the capped buffer, but do not leave that card's audio running.
+function pauseRetainedCard(card) {
+    if (!card) return;
+    const media = card.querySelector('video');
+    if (media && !media.paused && typeof media.pause === 'function') media.pause();
+}
+
 // A card ahead of the current one that holds preloaded media (and is not
 // itself playing: adopting a preload clears these marks).
 function isWarmAhead(card, cardIndex, currentIndex) {
@@ -1701,8 +1710,9 @@ function setupObserver() {
             if (entry.isIntersecting && entry.intersectionRatio >= 0.6) {
                 playCard(index);
                 maybeLoadMore(index);
-            } else if (index !== currentVideoIndex && !isWarmAhead(entry.target, index, currentVideoIndex)) {
-                stopCard(entry.target);
+            } else if (index !== currentVideoIndex) {
+                if (!isWarmAhead(entry.target, index, currentVideoIndex)) stopCard(entry.target);
+                else pauseRetainedCard(entry.target);
             }
         });
     }, { threshold: [0.6], root: videoFeed });
