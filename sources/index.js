@@ -9,9 +9,9 @@ const { resolveCacheTtl } = require('../src/feed-logic');
 
 // Register a source by adding its module here. The file must export the
 // fields documented in the README section "Adding a source".
-// The order is the switcher order and the automatic fallback order; the
-// first visible one is what a browser with no saved source opens
-// (Pornhub, then 85po; the client's DEFAULT_SOURCE_ID is Pornhub too).
+// The order is the switcher order and the automatic fallback order. A
+// browser with nothing saved opens on 85po (DEFAULT_SOURCE_ID in
+// src/feed-logic.js). Sources with "enabled": false stay registered.
 const adapters = [
     require('./pornhub'),
     require('./85po'),
@@ -189,6 +189,16 @@ function decoratePlayback(playback) {
 
 function list() {
     return adapters.map(publicSource);
+}
+
+// What /api/sources tells the browser. Disabled sources and sources hidden
+// in config stay registered (list() and /api/status still show them) but
+// are not offered. A source hidden only after a failure streak is still
+// listed, with hidden/retryLater, so an open page can bring it back.
+function publicList() {
+    return adapters
+        .filter((adapter) => mirrors.enabledFor(adapter.id) && !mirrors.hiddenFor(adapter.id))
+        .map(publicSource);
 }
 
 function disabledIds() {
@@ -390,6 +400,7 @@ async function lookupExternal(sourceId, videoId) {
 
 module.exports = {
     list,
+    publicList,
     disabledIds,
     get,
     proxyView,

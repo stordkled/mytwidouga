@@ -2,8 +2,12 @@
 delete process.env.SOURCES_CONFIG;
 delete process.env.SOURCE_ENABLED_TWIKEEP;
 delete process.env.SOURCE_ENABLED_TWIHOZON;
+delete process.env.SOURCE_ENABLED_PORNHUB;
+delete process.env.SOURCE_ENABLED_TOKYOMOTION;
+delete process.env.SOURCE_ENABLED_TWIVIDEO;
 delete process.env.SOURCE_HIDDEN_TWIKEEP;
 delete process.env.SOURCE_HIDDEN_TWIHOZON;
+delete process.env.SOURCE_HIDDEN_TWIVIDEO;
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -16,7 +20,7 @@ const sources = require('../sources');
 const Logic = require('../src/feed-logic');
 
 const ROOT = path.join(__dirname, '..');
-const DISABLED = ['twikeep', 'twihozon'];
+const DISABLED = ['pornhub', 'twivideo', 'twikeep', 'tokyomotion', 'twihozon'];
 
 async function withFetch(handler, fn) {
     const original = globalThis.fetch;
@@ -67,7 +71,8 @@ test('the shipped config disables both sources and keeps their adapters', () => 
         assert.equal(entry.retryLater, undefined, 'a disabled source is not polled');
         assert.ok(sources.get(id), 'the adapter is still registered');
     }
-    assert.deepEqual(Logic.barSources(list, undefined).map((source) => source.id), ['pornhub', '85po', 'tokyomotion']);
+    assert.deepEqual(Logic.barSources(list, undefined).map((source) => source.id), ['85po']);
+    assert.deepEqual(sources.publicList().map((source) => source.id), ['85po']);
 });
 
 test('a disabled source is never offered, even as current or when all others are hidden', () => {
@@ -75,7 +80,7 @@ test('a disabled source is never offered, even as current or when all others are
     assert.equal(Logic.barSources(list, 'twikeep').some((source) => source.id === 'twikeep'), false);
     const allHidden = list.map((source) => ({ ...source, hidden: true }));
     const offered = Logic.barSources(allHidden, 'twihozon').map((source) => source.id);
-    assert.deepEqual(offered, ['pornhub', '85po', 'twivideo', 'tokyomotion']);
+    assert.deepEqual(offered, ['85po']);
     const failed = new Set(['pornhub', '85po', 'tokyomotion']);
     assert.equal(Logic.fallbackSource(list, 'tokyomotion', failed), null);
 });
@@ -112,15 +117,15 @@ test('SOURCE_ENABLED_<ID> brings a source back; SOURCE_HIDDEN does not', () => {
         const entry = sources.list().find((source) => source.id === 'twikeep');
         assert.equal(entry.enabled, true);
         assert.equal(entry.hidden, false);
-        assert.deepEqual(sources.disabledIds(), ['twihozon']);
+        assert.deepEqual(sources.disabledIds(), ['pornhub', 'twivideo', 'tokyomotion', 'twihozon']);
     } finally {
         delete process.env.SOURCE_ENABLED_TWIKEEP;
     }
 });
 
-test('a browser saved on a disabled source opens on Pornhub and forgets it', () => {
+test('a browser saved on a disabled source opens on 85po and forgets it', () => {
     const offered = Logic.barSources(sources.list(), undefined);
-    for (const id of DISABLED) assert.equal(Logic.initialSource(offered, id).id, 'pornhub');
+    for (const id of DISABLED) assert.equal(Logic.initialSource(offered, id).id, '85po');
     const main = fs.readFileSync(path.join(ROOT, 'src', 'main.js'), 'utf8');
     assert.match(main, /saved && !sources\.some\(\(source\) => source\.id === saved && source\.enabled !== false\)/);
     assert.match(main, /localStorage\.removeItem\(STORAGE_SOURCE\)/);
@@ -173,7 +178,8 @@ test('/api/status reports the disabled sources and /api/videos declines them', a
             reject(new Error(`server exited with ${code}`));
         });
     });
-    assert.doesNotMatch(banner, /Sources:.*(twikeep|twihozon)/);
+    assert.match(banner, /Sources: 85po\n/);
+    assert.doesNotMatch(banner, /Sources:.*(pornhub|twivideo|twikeep|tokyomotion|twihozon)/);
 
     const status = await getJson(port, '/api/status');
     assert.equal(status.status, 200);
@@ -185,6 +191,14 @@ test('/api/status reports the disabled sources and /api/videos declines them', a
     assert.equal(videos.body.ok, false);
     assert.equal(videos.body.disabled, true);
     assert.deepEqual(videos.body.videos, []);
+
+    const listed = await getJson(port, '/api/sources');
+    assert.deepEqual(listed.body.sources.map((source) => source.id), ['85po']);
+    const pornhub = await getJson(port, '/api/videos?source=pornhub&period=24h');
+    assert.equal(pornhub.body.disabled, true);
+    assert.deepEqual(pornhub.body.videos, []);
+    const tokyo = await getJson(port, '/api/videos?source=tokyomotion&period=24h');
+    assert.equal(tokyo.body.disabled, true);
 
     const boot = await getJson(port, '/api/videos?source=twihozon&period=24h&boot=1');
     assert.equal(boot.body.bootSkipped, true);
