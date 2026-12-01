@@ -97,8 +97,8 @@ test('legal and contact pages cover the required policy and hide the inbox', () 
     const main = fs.readFileSync(path.join(ROOT, 'src', 'main.js'), 'utf8');
     for (const html of [legal, contact, index]) {
         assert.equal(html.includes(DEFAULT_FORWARD_TO), false);
-        assert.match(html, /6a97888e-site-verification/);
-        assert.match(html, /219cc01e9737172a570d4f1197a8f818/);
+        assert.match(html, /<meta name="6a97888e-site-verification" content="219cc01e9737172a570d4f1197a8f818">/);
+        assert.match(html, /<meta name="juicyads-site-verification" content="be7dd67d0cb72775930e8af5f7e5462f">/);
     }
     assert.match(legal, /does not produce/);
     assert.match(legal, /embedded from third-party platforms/);
@@ -406,9 +406,13 @@ test('the HTTP endpoints render the pages and enforce the form rules', async (t)
         });
     });
 
+    const verification = [
+        '<meta name="6a97888e-site-verification" content="219cc01e9737172a570d4f1197a8f818">',
+        '<meta name="juicyads-site-verification" content="be7dd67d0cb72775930e8af5f7e5462f">',
+    ];
     const home = await request(port, 'GET', '/');
     assert.equal(home.status, 200);
-    assert.match(home.body, /6a97888e-site-verification/);
+    for (const tag of verification) assert.match(home.body, new RegExp(tag));
     assert.match(home.body, /href="\/legal"/);
     assert.match(home.body, /href="\/contact"/);
     assert.equal(home.body.includes(DEFAULT_FORWARD_TO), false);
@@ -417,11 +421,13 @@ test('the HTTP endpoints render the pages and enforce the form rules', async (t)
     assert.equal(legal.status, 200);
     assert.match(legal.body, /<h1>2257 and DMCA<\/h1>/);
     assert.match(legal.body, /href="\/contact"/);
+    for (const tag of verification) assert.match(legal.body, new RegExp(tag));
     assert.equal(legal.body.includes(DEFAULT_FORWARD_TO), false);
 
     const form = await request(port, 'GET', '/contact');
     assert.equal(form.status, 200);
     assert.match(form.body, /<form method="post" action="\/contact"/);
+    for (const tag of verification) assert.match(form.body, new RegExp(tag));
     assert.equal(form.body.includes(DEFAULT_FORWARD_TO), false);
 
     assert.equal((await request(port, 'GET', '/api/contact')).status, 405);
