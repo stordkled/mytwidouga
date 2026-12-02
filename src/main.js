@@ -500,12 +500,16 @@ function clearInfeedAds() {
 
 // One ad after every Nth video (config `every`, default 6). Mounting runs
 // only after the shell is in the feed, and a thrown ad never stops paging.
+function watchFeedCard(card) {
+    if (feedObserver && card) feedObserver.observe(card);
+}
+
 function mountInfeedAfter(index) {
     const api = window.Ads;
     if (!api || !adsRuntime) return;
     try {
         if (!api.adFollowsVideo(index, adsRuntime.every())) return;
-        adsRuntime.mountInfeed(videoFeed);
+        watchFeedCard(adsRuntime.mountInfeed(videoFeed));
     } catch { /* a broken ad cannot stop paging or playback */ }
 }
 
@@ -519,7 +523,7 @@ function backfillInfeedAds() {
             if (!api.adFollowsVideo(index, every)) return;
             const next = card.nextElementSibling;
             if (next && next.classList.contains('ad-card')) return;
-            adsRuntime.mountInfeed(videoFeed, card);
+            watchFeedCard(adsRuntime.mountInfeed(videoFeed, card));
         });
     } catch { /* the feed already on screen stays up */ }
 }
@@ -1082,6 +1086,7 @@ function stopCard(card) {
 }
 
 function stopAll() {
+    pausedForAd = false;
     resetDirectPrime();
     if (directDwellTimer) clearTimeout(directDwellTimer);
     directDwellTimer = null;
@@ -1834,6 +1839,49 @@ function preloadCard(index, offset) {
 }
 
 let feedObserver = null;
+// Set when the on-screen video was playing and an ad slide took its place.
+// Scrolling back to that same video resumes it; a manual pause does not.
+let pausedForAd = false;
+
+function suspendPlaybackForAd() {
+    const card = cardAt(currentVideoIndex);
+    if (!card) return;
+    const frame = card.querySelector('iframe.embed-player');
+    if (frame && frame.getAttribute('src')) {
+        frame.dataset.adHeld = frame.getAttribute('src');
+        frame.removeAttribute('src');
+        pausedForAd = true;
+        return;
+    }
+    const media = card.querySelector('video');
+    if (media && !media.paused && typeof media.pause === 'function') {
+        media.pause();
+        pausedForAd = true;
+    }
+}
+
+function resumePlaybackAfterAd(index) {
+    if (!pausedForAd || index !== currentVideoIndex) {
+        pausedForAd = false;
+        return;
+    }
+    pausedForAd = false;
+    const card = cardAt(index);
+    if (!card) return;
+    const frame = card.querySelector('iframe.embed-player');
+    if (frame && frame.dataset.adHeld) {
+        const held = frame.dataset.adHeld;
+        frame.dataset.adHeld = '';
+        frame.src = held;
+        return;
+    }
+    const media = card.querySelector('video');
+    if (!media || !media.paused || typeof media.play !== 'function') return;
+    if (!(media.getAttribute('src') || media.currentSrc)) return;
+    media.muted = isMuted;
+    const pending = media.play();
+    if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+}
 
 function setupObserver() {
     // One observer per feed. A new one per render kept the old cards (and
@@ -1841,20 +1889,36 @@ function setupObserver() {
     if (feedObserver) feedObserver.disconnect();
     const observer = new IntersectionObserver((entries) => {
         entries.forEach((entry) => {
-            if (entry.target.classList.contains('ad-card')) return;
+            const isAd = entry.target.classList.contains('ad-card');
             const index = Number(entry.target.dataset.index);
-            if (!Number.isInteger(index)) return;
-            if (entry.isIntersecting && entry.intersectionRatio >= 0.6) {
+            const action = window.Ads && window.Ads.feedSlideAction
+                ? window.Ads.feedSlideAction({
+                    isAd,
+                    intersecting: entry.isIntersecting,
+                    ratio: entry.intersectionRatio,
+                    index,
+                }, { pausedForAd, currentIndex: currentVideoIndex })
+                : (isAd ? 'ignore' : (entry.isIntersecting && entry.intersectionRatio >= 0.6 ? 'play' : 'leave'));
+            if (action === 'suspend') {
+                suspendPlaybackForAd();
+                return;
+            }
+            if (action === 'ignore' || isAd || !Number.isInteger(index)) return;
+            if (action === 'resume') resumePlaybackAfterAd(index);
+            if (action === 'play' || action === 'resume') {
+                if (action === 'play') pausedForAd = false;
                 playCard(index);
                 maybeLoadMore(index);
-            } else if (index !== currentVideoIndex) {
+                return;
+            }
+            if (index !== currentVideoIndex) {
                 if (!isWarmAhead(entry.target, index, currentVideoIndex)) stopCard(entry.target);
                 else pauseRetainedCard(entry.target);
             }
         });
     }, { threshold: [0.6], root: videoFeed });
     feedObserver = observer;
-    videoFeed.querySelectorAll('.video-card').forEach((card) => observer.observe(card));
+    videoFeed.querySelectorAll('.video-card, .ad-card').forEach((card) => observer.observe(card));
 }
 
 function togglePlayPause(index) {
