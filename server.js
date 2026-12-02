@@ -11,6 +11,7 @@ const { createTimingLog } = require('./src/feed-logic');
 const { servePornhubEmbed } = require('./lib/pornhub-embed');
 const { createContactService } = require('./lib/contact');
 const pages = require('./lib/pages');
+const ads = require('./src/ads');
 
 const contact = createContactService();
 
@@ -118,6 +119,13 @@ async function handle(req, res) {
 
     if (url.pathname === '/api/sources') {
         sendJson(res, 200, { sources: sources.publicList(), playback: sources.playbackConfig() });
+        return;
+    }
+
+    // Merged ad config (file + ADS_* env). The feed renders from this; a
+    // failure here is an empty placement, not a failed video request.
+    if (url.pathname === '/api/ads') {
+        sendJson(res, 200, ads.clientPayload());
         return;
     }
 

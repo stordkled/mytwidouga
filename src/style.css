@@ -1074,6 +1074,76 @@ body.has-note {
     }
 }
 
+/* In-feed ad. Same snap slide as a video so paging and flings still land
+   on a full screen. The creative itself stays small and centered. */
+.ad-card {
+    height: 100dvh;
+    width: 100%;
+    scroll-snap-align: start;
+    scroll-snap-stop: always;
+    position: relative;
+    overflow: hidden;
+    background: #000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding:
+        calc(var(--source-bar-height) + var(--note-height) + 16px)
+        16px
+        calc(var(--nav-height) + var(--safe-bottom) + 16px);
+}
+
+.ad-card-frame {
+    max-width: 100%;
+    max-height: 100%;
+}
+
+.ad-card-frame ins {
+    display: block;
+    margin: 0 auto;
+}
+
+/* Fixed banner above the period bar. Closing it removes the node; the
+   session flag is what keeps it from coming back. */
+.ad-sticky {
+    position: fixed;
+    z-index: 45;
+    left: 50%;
+    bottom: calc(var(--nav-height) + var(--safe-bottom) + 8px);
+    transform: translateX(-50%);
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    max-width: calc(100vw - 12px);
+}
+
+.ad-sticky-frame {
+    max-width: calc(100vw - 56px);
+    overflow: hidden;
+}
+
+.ad-sticky-frame ins {
+    display: block;
+}
+
+.ad-sticky-close {
+    flex: 0 0 auto;
+    width: 44px;
+    height: 44px;
+    border: 0;
+    border-radius: var(--radius-full);
+    background: rgba(0, 0, 0, 0.82);
+    color: #fff;
+    font-size: 22px;
+    line-height: 1;
+    cursor: pointer;
+}
+
+.ad-sticky-close:focus-visible {
+    outline: 2px solid #fff;
+    outline-offset: 2px;
+}
+
 /* Source bar rules are declared after the first desktop query, so center them here. */
 @media (min-width: 768px) {
     .source-bar,
