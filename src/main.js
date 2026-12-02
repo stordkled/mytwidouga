@@ -863,22 +863,34 @@ function createVideoCard(video, index) {
     });
     media.addEventListener('loadedmetadata', applyStartOffset);
     media.addEventListener('durationchange', applyStartOffset);
+    let ending = false;
     media.addEventListener('ended', () => {
-        if (media.dataset.rewinding === '1') return;
+        if (ending || media.dataset.rewinding === '1') return;
         if (!Number.isFinite(media.duration) || media.duration < 1) return;
         if (media.currentTime + 0.75 < media.duration) return;
-        media.dataset.rewinding = '1';
-        const resume = () => {
-            media.dataset.rewinding = '';
-            const playPromise = media.play();
-            if (playPromise) playPromise.catch(() => {});
+        ending = true;
+        const rewind = () => {
+            if (media.dataset.rewinding === '1') return;
+            media.dataset.rewinding = '1';
+            const resume = () => {
+                media.dataset.rewinding = '';
+                ending = false;
+                const playPromise = media.play();
+                if (playPromise) playPromise.catch(() => {});
+            };
+            media.addEventListener('seeked', resume, { once: true });
+            try {
+                media.currentTime = startAt();
+            } catch {
+                media.dataset.rewinding = '';
+                ending = false;
+            }
         };
-        media.addEventListener('seeked', resume, { once: true });
-        try {
-            media.currentTime = startAt();
-        } catch {
-            media.dataset.rewinding = '';
+        if (adsRuntime && typeof adsRuntime.playPostroll === 'function') {
+            adsRuntime.playPostroll(card, cardSource.id).then(rewind).catch(rewind);
+            return;
         }
+        rewind();
     });
     bindSeekbar(card);
 
@@ -1059,6 +1071,10 @@ function releaseMedia(media) {
 function stopCard(card) {
     if (!card) return;
     setCardLoading(card, false);
+    card.querySelectorAll('.ad-player').forEach((node) => {
+        if (typeof node._adFinish === 'function') node._adFinish('cancel');
+        else node.remove();
+    });
     card._warmUrl = null;
     card._warmEmbed = false;
     releasePrebuffer(card);
@@ -1694,6 +1710,12 @@ async function playCard(index) {
     );
     let modes = orderedModes();
 
+    if (adsRuntime && typeof adsRuntime.hidePause === 'function') adsRuntime.hidePause(card);
+    try {
+        if (adsRuntime && typeof adsRuntime.playPreroll === 'function') await adsRuntime.playPreroll(card, sourceId);
+    } catch { /* a failed pre-roll must not block the video */ }
+    if (!current()) return;
+
     let resolvedOnceMore = false;
     let steps = 0;
     for (let i = 0; i < modes.length && steps < MAX_LADDER_STEPS; i += 1) {
@@ -1930,11 +1952,13 @@ function togglePlayPause(index) {
         return;
     }
     if (media.paused) {
+        if (adsRuntime && typeof adsRuntime.hidePause === 'function') adsRuntime.hidePause(card);
         media.muted = isMuted;
         media.play().then(() => showPlayIcon(index, false, false)).catch(() => {});
     } else {
         media.pause();
         showPlayIcon(index, true, false);
+        if (adsRuntime && typeof adsRuntime.showPause === 'function') adsRuntime.showPause(card, sourceOf(videos[index]));
     }
 }
 

@@ -533,6 +533,164 @@ describe('ads placement', () => {
     });
 });
 
+describe('in-player ads', () => {
+    test('pre-roll is capped by video count and by time', () => {
+        const slot = { zoneId: '1' };
+        let state = { videosSince: 0, shownAt: 0 };
+        const every = 3;
+        const seen = [];
+        for (let i = 0; i < 6; i += 1) {
+            const decision = Ads.prerollDecision({
+                slot,
+                videosSince: state.videosSince,
+                shownAt: state.shownAt,
+                now: 1000 + i,
+                everyVideos: every,
+                periodMs: 0,
+            });
+            seen.push(decision.show);
+            state = decision.state;
+        }
+        assert.deepEqual(seen, [false, false, true, false, false, true]);
+
+        const blocked = Ads.prerollDecision({
+            slot,
+            videosSince: 3,
+            shownAt: 5000,
+            now: 5000 + 1000,
+            everyVideos: 3,
+            periodMs: 60 * 1000,
+        });
+        assert.equal(blocked.show, false);
+        assert.equal(blocked.reason, 'time');
+        assert.equal(blocked.state.videosSince, 3);
+        const later = Ads.prerollDecision({
+            slot,
+            videosSince: blocked.state.videosSince,
+            shownAt: blocked.state.shownAt,
+            now: 5000 + 60 * 1000,
+            everyVideos: 3,
+            periodMs: 60 * 1000,
+        });
+        assert.equal(later.show, true);
+        assert.equal(Ads.prerollDecision({ slot: null, videosSince: 0, shownAt: 0, now: 1, everyVideos: 1, periodMs: 0 }).show, false);
+    });
+
+    test('pre-roll skip and a failed script both release playback', async () => {
+        const config = Ads.loadConfig({ env: { ADS_PLAYER_PREROLL_EVERY: '1', ADS_PLAYER_PREROLL_COUNTDOWN: '5' } });
+        const doc = fakeDocument();
+        const timers = [];
+        const runtime = Ads.createRuntime({
+            config,
+            document: doc,
+            localStorage: memoryStorage(),
+            sessionStorage: memoryStorage(),
+            pathname: () => '/',
+            now: () => NOW,
+            schedule(fn) { timers.push(fn); return timers.length; },
+            cancel() {},
+        });
+        const card = doc.createElement('div');
+        doc.body.appendChild(card);
+        const pending = runtime.playPreroll(card, 'pornhub');
+        const overlay = card.querySelector('.ad-player');
+        assert.ok(overlay);
+        assert.equal(overlay.getAttribute('data-ad-zone'), '6117210');
+        assert.match(overlay.querySelector('.ad-player-skip').textContent, /Skip/);
+        click(overlay.querySelector('.ad-player-skip'));
+        await pending;
+        assert.equal(card.querySelector('.ad-player'), null);
+
+        const again = doc.createElement('div');
+        doc.body.appendChild(again);
+        const failing = runtime.playPreroll(again, 'pornhub');
+        const script = again.querySelector('script');
+        assert.equal(typeof script.onerror, 'function');
+        script.onerror();
+        await failing;
+        assert.equal(again.querySelector('.ad-player'), null);
+
+        const timed = Ads.createRuntime({
+            config: Ads.loadConfig({ env: { ADS_PLAYER_PREROLL_EVERY: '1', ADS_PLAYER_PREROLL_COUNTDOWN: '1' } }),
+            document: doc,
+            localStorage: memoryStorage(),
+            sessionStorage: memoryStorage(),
+            pathname: () => '/',
+            now: () => NOW,
+            schedule(fn) { timers.push(fn); return timers.length; },
+            cancel() {},
+        });
+        const host = doc.createElement('div');
+        doc.body.appendChild(host);
+        const waiting = timed.playPreroll(host, 'pornhub');
+        assert.ok(host.querySelector('.ad-player'));
+        const start = timers.length;
+        timers[timers.length - 1]();
+        await waiting;
+        assert.ok(timers.length >= start);
+        assert.equal(host.querySelector('.ad-player'), null);
+    });
+
+    test('pause overlay shows over the player and hides on resume or close', () => {
+        const config = Ads.loadConfig({ env: {} });
+        const doc = fakeDocument();
+        const runtime = Ads.createRuntime({
+            config,
+            document: doc,
+            localStorage: memoryStorage(),
+            sessionStorage: memoryStorage(),
+            pathname: () => '/',
+            now: () => NOW,
+        });
+        const card = doc.createElement('div');
+        doc.body.appendChild(card);
+        assert.equal(Ads.pauseOverlayDecision({ slot: null, paused: true, dismissed: false }).show, false);
+        assert.equal(Ads.pauseOverlayDecision({ slot: { zoneId: '1' }, paused: false, dismissed: false }).show, false);
+        runtime.showPause(card, '85po');
+        const overlay = card.querySelector('.ad-player-pause');
+        assert.ok(overlay);
+        assert.equal(overlay.getAttribute('data-ad-zone'), '1135925');
+        assert.match(Ads.renderSlot(Ads.playerSlot(config, '85po', 'pause')), /1135925/);
+        assert.doesNotMatch(Ads.renderSlot(Ads.playerSlot(config, '85po', 'pause')), /magsrv|6117210/);
+        runtime.hidePause(card);
+        assert.equal(card.querySelector('.ad-player-pause'), null);
+        runtime.showPause(card, 'pornhub');
+        assert.equal(card.querySelector('.ad-player-pause').getAttribute('data-ad-zone'), '6117210');
+        click(card.querySelector('.ad-player-skip'));
+        assert.equal(card.querySelector('.ad-player-pause'), null);
+    });
+
+    test('player slots follow the source network and can be switched off', () => {
+        const config = Ads.loadConfig({ env: {} });
+        const juicy = Ads.playerSlot(config, '85po', 'preroll');
+        const exo = Ads.playerSlot(config, 'pornhub', 'pause');
+        assert.equal(juicy.format, 'juicyads');
+        assert.equal(juicy.zoneId, '1135925');
+        assert.equal(exo.format, 'exoclick-banner');
+        assert.equal(exo.zoneId, '6117210');
+        assert.equal(Ads.playerSlot(config, '85po', 'postroll'), null);
+        assert.equal(Ads.playerSlot(config, 'tokyomotion', 'preroll').zoneId, '6117210');
+        assert.doesNotMatch(Ads.renderSlot(juicy), /magsrv|pemsrv|6117210/);
+        assert.doesNotMatch(Ads.renderSlot(exo), /jads\.co|1135925/);
+
+        const tuned = Ads.mergeConfig(fileConfig(), {
+            ADS_SLOT_PREROLL: '0',
+            ADS_PLAYER_PREROLL_EVERY: '4',
+            ADS_PLAYER_PREROLL_COUNTDOWN: '8',
+            ADS_ZONE_EXOCLICK_PREROLL: '7001',
+            ADS_PLAYER_POSTROLL: '1',
+        });
+        assert.equal(tuned.player.preroll.enabled, true);
+        assert.equal(tuned.player.preroll.everyVideos, 4);
+        assert.equal(tuned.player.preroll.countdownSec, 8);
+        assert.equal(tuned.player.postroll.enabled, true);
+        assert.equal(Ads.playerSlot(tuned, 'pornhub', 'preroll'), null);
+        assert.equal(tuned.networks.exoclick.slots.preroll.zoneId, '7001');
+        assert.equal(Ads.playerSlot(tuned, '85po', 'pause').zoneId, '1135925');
+        assert.equal(Ads.playerSlot(Ads.mergeConfig(fileConfig(), { ADS_PLAYER_PREROLL: '0' }), 'pornhub', 'preroll'), null);
+    });
+});
+
 function freePort() {
     return new Promise((resolve, reject) => {
         const probe = net.createServer();

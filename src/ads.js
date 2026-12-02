@@ -28,6 +28,12 @@
         return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
     }
 
+    function nonNegativeInt(value, fallback) {
+        if (value == null || value === '') return fallback;
+        const parsed = Number(value);
+        return Number.isInteger(parsed) && parsed >= 0 ? parsed : fallback;
+    }
+
     function finiteNumber(value, fallback) {
         if (value == null || value === '') return fallback;
         const parsed = Number(value);
@@ -72,6 +78,46 @@
         }
     }
 
+    function playerRules(file) {
+        const source = file || {};
+        const preroll = source.preroll || {};
+        const pause = source.pause || {};
+        const postroll = source.postroll || {};
+        return {
+            preroll: {
+                enabled: source.preroll ? preroll.enabled !== false : true,
+                countdownSec: nonNegativeInt(preroll.countdownSec, 5),
+                everyVideos: nonNegativeInt(preroll.everyVideos, 3),
+                periodMinutes: nonNegativeInt(preroll.periodMinutes, 0),
+            },
+            pause: {
+                enabled: source.pause ? pause.enabled !== false : true,
+            },
+            postroll: {
+                enabled: postroll.enabled === true,
+                countdownSec: nonNegativeInt(postroll.countdownSec, 5),
+            },
+        };
+    }
+
+    function applyPlayerEnv(player, settings) {
+        const prerollFlag = envFlag(settings.ADS_PLAYER_PREROLL);
+        const pauseFlag = envFlag(settings.ADS_PLAYER_PAUSE);
+        const postrollFlag = envFlag(settings.ADS_PLAYER_POSTROLL);
+        if (prerollFlag != null) player.preroll.enabled = prerollFlag;
+        if (pauseFlag != null) player.pause.enabled = pauseFlag;
+        if (postrollFlag != null) player.postroll.enabled = postrollFlag;
+        const countdown = nonNegativeInt(settings.ADS_PLAYER_PREROLL_COUNTDOWN, null);
+        const every = nonNegativeInt(settings.ADS_PLAYER_PREROLL_EVERY, null);
+        const period = nonNegativeInt(settings.ADS_PLAYER_PREROLL_MINUTES, null);
+        const postCountdown = nonNegativeInt(settings.ADS_PLAYER_POSTROLL_COUNTDOWN, null);
+        if (countdown != null) player.preroll.countdownSec = countdown;
+        if (every != null) player.preroll.everyVideos = every;
+        if (period != null) player.preroll.periodMinutes = period;
+        if (postCountdown != null) player.postroll.countdownSec = postCountdown;
+        player.preroll.periodMs = player.preroll.periodMinutes * 60 * 1000;
+    }
+
     function eachSlot(config, visit) {
         const networks = config.networks || {};
         Object.keys(networks).forEach((name) => {
@@ -95,6 +141,7 @@
                 maxCount: positiveInt(source.popunder && source.popunder.maxCount, 1),
                 periodMinutes: positiveInt(source.popunder && source.popunder.periodMinutes, 1440),
             },
+            player: playerRules(source.player),
             sourceNetworks: {},
             networks: source.networks && typeof source.networks === 'object' ? source.networks : {},
         };
@@ -108,6 +155,7 @@
         const count = positiveInt(settings.ADS_POPUNDER_COUNT, null);
         if (count) config.popunder.maxCount = count;
         config.popunder.periodMs = config.popunder.periodMinutes * 60 * 1000;
+        applyPlayerEnv(config.player, settings);
 
         Object.keys(source.sourceNetworks || {}).forEach((sourceId) => {
             config.sourceNetworks[sourceId] = String(source.sourceNetworks[sourceId]);
@@ -132,6 +180,11 @@
             if (slot.zoneId != null) slot.zoneId = String(slot.zoneId);
             const override = settings[`ADS_ZONE_${envToken(name)}_${envToken(slotName)}`];
             if (override != null && String(override).trim() !== '') slot.zoneId = String(override).trim();
+            const specific = envFlag(settings[`ADS_SLOT_${envToken(name)}_${envToken(slotName)}`]);
+            const globalSlot = envFlag(settings[`ADS_SLOT_${envToken(slotName)}`]);
+            if (specific != null) slot.enabled = specific;
+            if (globalSlot != null) slot.enabled = globalSlot;
+            else if (specific == null) slot.enabled = slot.enabled !== false;
             if (slot.format === 'exoclick-popunder') {
                 if (minutes) slot.frequencyPeriod = minutes;
                 if (count) slot.frequencyCount = count;
@@ -203,15 +256,56 @@
 
     function filledSlot(slots, name) {
         const slot = slots && slots[name];
-        if (!slot || slot.zoneId == null || String(slot.zoneId).trim() === '') return null;
+        if (!slot || slot.enabled === false) return null;
+        if (slot.zoneId == null || String(slot.zoneId).trim() === '') return null;
         return slot;
+    }
+
+    function playerSlot(config, sourceId, kind) {
+        if (!config || !config.player || !config.player[kind] || config.player[kind].enabled === false) return null;
+        const network = networkFor(config, sourceId);
+        if (!network) return null;
+        return filledSlot(network.slots, kind);
+    }
+
+    // Pre-roll shows at most once every `everyVideos` starts and, when set,
+    // once every `periodMs`. The first videos count up to that interval.
+    // A time cap that is still open does not burn the video count.
+    function prerollDecision({ slot, videosSince, shownAt, now, everyVideos, periodMs }) {
+        const since = Number.isFinite(Number(videosSince)) ? Number(videosSince) : 0;
+        const every = nonNegativeInt(everyVideos, 0);
+        const period = nonNegativeInt(periodMs, 0);
+        const shown = Number.isFinite(Number(shownAt)) ? Number(shownAt) : 0;
+        const clock = Number.isFinite(Number(now)) ? Number(now) : 0;
+        const elapsed = shown ? clock - shown : Infinity;
+        const videoOk = every === 0 || since + 1 >= every;
+        const timeOk = period === 0 || elapsed >= period;
+        if (!slot || !videoOk || !timeOk) {
+            const nextSince = slot && !videoOk ? since + 1 : since;
+            return {
+                show: false,
+                reason: !slot ? 'off' : (!videoOk ? 'videos' : 'time'),
+                state: { videosSince: nextSince, shownAt: shown },
+            };
+        }
+        return { show: true, reason: 'ok', state: { videosSince: 0, shownAt: clock } };
+    }
+
+    function pauseOverlayDecision({ slot, paused, dismissed }) {
+        if (!slot || !paused || dismissed) return { show: false };
+        return { show: true };
     }
 
     function planFor(config, sourceId) {
         const network = networkFor(config, sourceId);
         const every = config && positiveInt(config.every, 6);
         if (!network) {
-            return { enabled: false, networkId: null, every, slots: { infeed: null, desktop: null, mobile: null, popunder: null } };
+            return {
+                enabled: false,
+                networkId: null,
+                every,
+                slots: { infeed: null, desktop: null, mobile: null, popunder: null, preroll: null, pause: null, postroll: null },
+            };
         }
         return {
             enabled: true,
@@ -222,6 +316,9 @@
                 desktop: filledSlot(network.slots, 'desktop'),
                 mobile: filledSlot(network.slots, 'mobile'),
                 popunder: filledSlot(network.slots, 'popunder'),
+                preroll: filledSlot(network.slots, 'preroll'),
+                pause: filledSlot(network.slots, 'pause'),
+                postroll: filledSlot(network.slots, 'postroll'),
             },
         };
     }
@@ -462,7 +559,7 @@ function adFollowsVideo(index, every) {
         return false;
     }
 
-    function externalScript(doc, src, attrs) {
+    function externalScript(doc, src, attrs, hooks) {
         const script = doc.createElement('script');
         script.async = true;
         script.src = src;
@@ -470,7 +567,9 @@ function adFollowsVideo(index, every) {
         Object.keys(attrs || {}).forEach((key) => {
             if (attrs[key] != null) script.setAttribute(key, attrs[key]);
         });
-        script.onerror = function onAdScriptError() {};
+        script.onerror = function onAdScriptError() {
+            if (hooks && typeof hooks.onFail === 'function') hooks.onFail();
+        };
         return script;
     }
 
@@ -485,13 +584,13 @@ function adFollowsVideo(index, every) {
         }
     }
 
-    function mountSlot(doc, parent, slot) {
+    function mountSlot(doc, parent, slot, hooks) {
         if (!doc || !parent || !slot || typeof doc.createElement !== 'function') return;
         guardDocumentWrite(doc);
         const src = scriptSrc(slot);
         if (slot.format === 'exoclick-banner') {
             if (src && !hasScript(doc, src)) {
-                const loader = externalScript(doc, src, { type: 'application/javascript' });
+                const loader = externalScript(doc, src, { type: 'application/javascript' }, hooks);
                 armWriteSlot(doc, loader);
                 parent.appendChild(loader);
             }
@@ -507,7 +606,7 @@ function adFollowsVideo(index, every) {
         }
         if (slot.format === 'juicyads') {
             if (src && !hasScript(doc, src)) {
-                const loader = externalScript(doc, src, { type: 'text/javascript', 'data-cfasync': 'false' });
+                const loader = externalScript(doc, src, { type: 'text/javascript', 'data-cfasync': 'false' }, hooks);
                 armWriteSlot(doc, loader);
                 parent.appendChild(loader);
             }
@@ -632,6 +731,90 @@ function adFollowsVideo(index, every) {
         return '/';
     }
 
+    function mountPlayerOverlay(doc, parent, slot, options) {
+        const opts = options || {};
+        const kind = opts.kind || 'preroll';
+        const root = doc.createElement('div');
+        root.className = kind === 'pause' ? 'ad-player ad-player-pause' : 'ad-player';
+        if (root.setAttribute) {
+            root.setAttribute('data-ad-kind', kind);
+            root.setAttribute('data-ad-zone', String(slot.zoneId));
+        }
+        const frame = doc.createElement('div');
+        frame.className = 'ad-player-frame';
+        applyFrameSize(frame, slot);
+        const skip = doc.createElement('button');
+        skip.type = 'button';
+        skip.className = 'ad-player-skip';
+        if (skip.setAttribute) {
+            skip.setAttribute('aria-label', kind === 'pause' ? 'Close advertisement' : 'Skip advertisement');
+        }
+        const countdown = kind === 'pause' ? 0 : nonNegativeInt(opts.countdownSec, 0);
+        let left = countdown;
+        const label = () => {
+            if (kind === 'pause') return '\u00d7';
+            return left > 0 ? `Skip ${left}` : 'Skip';
+        };
+        skip.textContent = label();
+        let finished = false;
+        let timer = null;
+        const schedule = typeof opts.schedule === 'function' ? opts.schedule : (fn, ms) => setTimeout(fn, ms);
+        const cancelTimer = typeof opts.cancel === 'function' ? opts.cancel : (id) => clearTimeout(id);
+        const finish = (reason) => {
+            if (finished) return;
+            finished = true;
+            if (timer != null) {
+                try { cancelTimer(timer); } catch { /* already cleared */ }
+                timer = null;
+            }
+            try { if (root.remove) root.remove(); } catch { /* already gone */ }
+            try { if (opts.onDone) opts.onDone(reason); } catch { /* caller still continues */ }
+        };
+        root._adFinish = finish;
+        bindClose(skip, { dismiss() {} }, () => finish(kind === 'pause' ? 'close' : 'skip'));
+        if (root.append) root.append(frame, skip);
+        else {
+            root.appendChild(frame);
+            root.appendChild(skip);
+        }
+        root._adSlot = slot;
+        if (parent && typeof parent.appendChild === 'function') parent.appendChild(root);
+        try {
+            mountSlot(doc, frame, slot, { onFail() { finish('fail'); } });
+        } catch {
+            finish('fail');
+            return root;
+        }
+        if (finished || kind === 'pause') return root;
+        if (countdown <= 0) {
+            finish('timeout');
+            return root;
+        }
+        const tick = () => {
+            left -= 1;
+            skip.textContent = label();
+            if (left <= 0) finish('timeout');
+            else timer = schedule(tick, 1000);
+        };
+        timer = schedule(tick, 1000);
+        schedule(() => finish('timeout'), (countdown + 2) * 1000);
+        return root;
+    }
+
+    function readPrerollState(storage, key) {
+        try {
+            const raw = storage && storage.getItem(key);
+            const parsed = raw ? JSON.parse(raw) : null;
+            if (!parsed || typeof parsed !== 'object') return { videosSince: 0, shownAt: 0 };
+            return {
+                videosSince: nonNegativeInt(parsed.videosSince, 0),
+                shownAt: nonNegativeInt(parsed.shownAt, 0),
+            };
+        } catch {
+            return { videosSince: 0, shownAt: 0 };
+        }
+    }
+
     function createRuntime(options) {
         const settings = options || {};
         const config = settings.config || disabledConfig();
@@ -642,8 +825,68 @@ function adFollowsVideo(index, every) {
         const mobileQuery = settings.mobileQuery || { matches: false };
         const sticky = createStickyController(session, storageKey(config, 'sticky'));
         const popKey = storageKey(config, 'popunder');
+        const prerollKey = storageKey(config, 'preroll');
         let sourceId = settings.sourceId || '';
         let popunderArmed = false;
+        let prerollState = readPrerollState(local, prerollKey);
+
+        function savePreroll(next) {
+            prerollState = next || { videosSince: 0, shownAt: 0 };
+            try {
+                if (local) local.setItem(prerollKey, JSON.stringify(prerollState));
+            } catch { /* the in-memory state still caps this page */ }
+        }
+
+        function kindSlot(kind, source) {
+            return playerSlot(config, source || sourceId, kind);
+        }
+
+        function playGate(card, kind, source) {
+            return new Promise((resolve) => {
+                let settled = false;
+                const done = () => {
+                    if (settled) return;
+                    settled = true;
+                    resolve();
+                };
+                try {
+                    if (!card || !adsAllowed(pathnameOf(doc, settings.pathname), config)) {
+                        done();
+                        return;
+                    }
+                    const rule = (config.player && config.player[kind]) || {};
+                    const slot = kindSlot(kind, source);
+                    if (kind === 'preroll') {
+                        const decision = prerollDecision({
+                            slot,
+                            videosSince: prerollState.videosSince,
+                            shownAt: prerollState.shownAt,
+                            now: now(),
+                            everyVideos: rule.everyVideos,
+                            periodMs: rule.periodMs,
+                        });
+                        savePreroll(decision.state);
+                        if (!decision.show) {
+                            done();
+                            return;
+                        }
+                    } else if (!slot || rule.enabled === false) {
+                        done();
+                        return;
+                    }
+                    const overlay = mountPlayerOverlay(doc, card, slot, {
+                        kind,
+                        countdownSec: rule.countdownSec,
+                        schedule: settings.schedule,
+                        cancel: settings.cancel,
+                        onDone: done,
+                    });
+                    if (!overlay) done();
+                } catch {
+                    done();
+                }
+            });
+        }
 
         function isMobile() {
             return Boolean(mobileQuery && mobileQuery.matches);
@@ -717,6 +960,31 @@ function adFollowsVideo(index, every) {
             every() {
                 return positiveInt(config.every, 6);
             },
+            playPreroll(card, source) {
+                return playGate(card, 'preroll', source);
+            },
+            playPostroll(card, source) {
+                return playGate(card, 'postroll', source);
+            },
+            showPause(card, source) {
+                try {
+                    if (!card || !adsAllowed(pathnameOf(doc, settings.pathname), config)) return;
+                    const existing = card.querySelector && card.querySelector('.ad-player-pause');
+                    if (existing) return;
+                    const slot = kindSlot('pause', source);
+                    if (!pauseOverlayDecision({ slot, paused: true, dismissed: false }).show) return;
+                    mountPlayerOverlay(doc, card, slot, { kind: 'pause', onDone() {} });
+                } catch { /* pause still works */ }
+            },
+            hidePause(card) {
+                try {
+                    if (!card || !card.querySelectorAll) return;
+                    card.querySelectorAll('.ad-player-pause').forEach((node) => {
+                        if (typeof node._adFinish === 'function') node._adFinish('resume');
+                        else if (node.remove) node.remove();
+                    });
+                } catch { /* playback continues */ }
+            },
             mountInfeed(parent, after) {
                 try {
                     const plan = currentPlan();
@@ -747,6 +1015,9 @@ function adFollowsVideo(index, every) {
         chromeSlot,
         adFollowsVideo,
         feedSlideAction,
+        playerSlot,
+        prerollDecision,
+        pauseOverlayDecision,
         interleave,
         adsInRange,
         popunderDecision,
