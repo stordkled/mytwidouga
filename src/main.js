@@ -165,13 +165,21 @@ function ensureThumbMode(sourceId, sample) {
 
 const PLAYBACK_LADDER = ['direct', 'playlist-proxy', 'proxy', 'embed'];
 
+// The relay may live on its own host (server MEDIA_ORIGIN, sent in
+// /api/sources playback.mediaOrigin) so video bytes skip the page's CDN.
+// Empty until the config arrives, which keeps the relay on this origin.
+function relayOrigin() {
+    const origin = playbackConfig && playbackConfig.mediaOrigin;
+    return typeof origin === 'string' && /^https?:\/\/[^/?#\s]+$/.test(origin) ? origin : '';
+}
+
 function mediaProxy(sourceId, url) {
     if (!url) return '';
-    return `/proxy/media?source=${encodeURIComponent(sourceId)}&url=${encodeURIComponent(url)}`;
+    return `${relayOrigin()}/proxy/media?source=${encodeURIComponent(sourceId)}&url=${encodeURIComponent(url)}`;
 }
 
 function playlistProxy(sourceId, url) {
-    return `/proxy/playlist?source=${encodeURIComponent(sourceId)}&url=${encodeURIComponent(url)}`;
+    return `${relayOrigin()}/proxy/playlist?source=${encodeURIComponent(sourceId)}&url=${encodeURIComponent(url)}`;
 }
 
 function playbackNeedsProxy(playback) {
