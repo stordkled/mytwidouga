@@ -241,6 +241,19 @@ describe('ads placement', () => {
         assert.equal(Ads.adFollowsVideo(11, 6), true);
     });
 
+    test('an ad slide suspends the current video and scrolling back resumes it', () => {
+        const playing = { pausedForAd: false, currentIndex: 5 };
+        assert.equal(Ads.feedSlideAction({ isAd: true, intersecting: true, ratio: 1, index: NaN }, playing), 'suspend');
+        assert.equal(Ads.feedSlideAction({ isAd: true, intersecting: true, ratio: 0.4, index: NaN }, playing), 'ignore');
+        assert.equal(Ads.feedSlideAction({ isAd: true, intersecting: false, ratio: 0, index: NaN }, playing), 'ignore');
+        const held = { pausedForAd: true, currentIndex: 5 };
+        assert.equal(Ads.feedSlideAction({ isAd: false, intersecting: true, ratio: 0.8, index: 5 }, held), 'resume');
+        assert.equal(Ads.feedSlideAction({ isAd: false, intersecting: true, ratio: 0.8, index: 6 }, held), 'play');
+        assert.equal(Ads.feedSlideAction({ isAd: false, intersecting: false, ratio: 0.2, index: 5 }, held), 'ignore');
+        assert.equal(Ads.feedSlideAction({ isAd: false, intersecting: false, ratio: 0, index: 4 }, playing), 'leave');
+        assert.equal(Ads.feedSlideAction({ isAd: false, intersecting: true, ratio: 0.8, index: 5 }, playing), 'play');
+    });
+
     test('85po is JuicyAds only and every other source is ExoClick', () => {
         const config = Ads.loadConfig({ env: {} });
         const po = Ads.planFor(config, '85po');
@@ -504,6 +517,10 @@ describe('ads placement', () => {
         assert.match(main, /querySelectorAll\('\.video-card'\)\.length/);
         assert.match(main, /adFollowsVideo\(index, adsRuntime\.every\(\)\)/);
         assert.match(main, /playCard\(index\);\s*maybeLoadMore\(index\);/);
+        assert.match(main, /feedSlideAction/);
+        assert.match(main, /suspendPlaybackForAd/);
+        assert.match(main, /resumePlaybackAfterAd/);
+        assert.match(main, /querySelectorAll\('\.video-card, \.ad-card'\)/);
         assert.match(main, /fetch\('\/api\/ads'\)/);
         assert.match(main, /a broken ad cannot stop paging or playback/);
         const server = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8');

@@ -233,7 +233,24 @@
         return mobile ? plan.slots.mobile : plan.slots.desktop;
     }
 
-    function adFollowsVideo(index, every) {
+    // What the feed observer should do with one intersection entry.
+    // An ad slide has no video index. While it fills the screen the outgoing
+    // video must suspend; scrolling back to that same video resumes it.
+    function feedSlideAction(entry, state) {
+        const visible = Boolean(entry && entry.intersecting && Number(entry.ratio) >= 0.6);
+        if (entry && entry.isAd) return visible ? 'suspend' : 'ignore';
+        const index = entry ? entry.index : NaN;
+        if (!Number.isInteger(index)) return 'ignore';
+        const currentIndex = state ? state.currentIndex : NaN;
+        if (visible) {
+            if (state && state.pausedForAd && index === currentIndex) return 'resume';
+            return 'play';
+        }
+        if (index !== currentIndex) return 'leave';
+        return 'ignore';
+    }
+
+function adFollowsVideo(index, every) {
         const step = Number(every);
         if (!Number.isInteger(step) || step < 1) return false;
         if (!Number.isInteger(index) || index < 0) return false;
@@ -729,6 +746,7 @@
         planFor,
         chromeSlot,
         adFollowsVideo,
+        feedSlideAction,
         interleave,
         adsInRange,
         popunderDecision,
