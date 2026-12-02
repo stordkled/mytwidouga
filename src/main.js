@@ -887,7 +887,17 @@ function createVideoCard(video, index) {
             }
         };
         if (adsRuntime && typeof adsRuntime.playPostroll === 'function') {
-            adsRuntime.playPostroll(card, cardSource.id).then(rewind).catch(rewind);
+            adsRuntime.playPostroll(card, cardSource.id).then((reason) => {
+                if (window.Ads && window.Ads.continueAfterPlayerAd && !window.Ads.continueAfterPlayerAd(reason)) {
+                    ending = false;
+                    media.dataset.rewinding = '';
+                    return;
+                }
+                rewind();
+            }).catch(() => {
+                ending = false;
+                media.dataset.rewinding = '';
+            });
             return;
         }
         rewind();

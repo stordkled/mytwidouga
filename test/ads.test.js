@@ -631,6 +631,36 @@ describe('in-player ads', () => {
         assert.equal(host.querySelector('.ad-player'), null);
     });
 
+    test('cancelling a post-roll does not count as a normal finish', async () => {
+        assert.equal(Ads.continueAfterPlayerAd('cancel'), false);
+        assert.equal(Ads.continueAfterPlayerAd('skip'), true);
+        assert.equal(Ads.continueAfterPlayerAd('timeout'), true);
+        assert.equal(Ads.continueAfterPlayerAd('fail'), true);
+        const config = Ads.loadConfig({ env: { ADS_PLAYER_POSTROLL: '1', ADS_PLAYER_POSTROLL_COUNTDOWN: '5' } });
+        const doc = fakeDocument();
+        const runtime = Ads.createRuntime({
+            config,
+            document: doc,
+            localStorage: memoryStorage(),
+            sessionStorage: memoryStorage(),
+            pathname: () => '/',
+            now: () => NOW,
+            schedule() { return 0; },
+            cancel() {},
+        });
+        const card = doc.createElement('div');
+        doc.body.appendChild(card);
+        const pending = runtime.playPostroll(card, 'pornhub');
+        const overlay = card.querySelector('.ad-player');
+        assert.ok(overlay);
+        overlay._adFinish('cancel');
+        assert.equal(await pending, 'cancel');
+        assert.equal(card.querySelector('.ad-player'), null);
+        const main = fs.readFileSync(path.join(ROOT, 'src', 'main.js'), 'utf8');
+        assert.match(main, /continueAfterPlayerAd\(reason\)/);
+        assert.match(main, /ending = false/);
+    });
+
     test('pause overlay shows over the player and hides on resume or close', () => {
         const config = Ads.loadConfig({ env: {} });
         const doc = fakeDocument();

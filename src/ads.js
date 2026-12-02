@@ -296,6 +296,12 @@
         return { show: true };
     }
 
+    // A swipe away finishes the overlay with "cancel". The video must not
+    // rewind after its media has been released.
+    function continueAfterPlayerAd(reason) {
+        return reason !== 'cancel';
+    }
+
     function planFor(config, sourceId) {
         const network = networkFor(config, sourceId);
         const every = config && positiveInt(config.every, 6);
@@ -844,10 +850,10 @@ function adFollowsVideo(index, every) {
         function playGate(card, kind, source) {
             return new Promise((resolve) => {
                 let settled = false;
-                const done = () => {
+                const done = (reason) => {
                     if (settled) return;
                     settled = true;
-                    resolve();
+                    resolve(reason || 'done');
                 };
                 try {
                     if (!card || !adsAllowed(pathnameOf(doc, settings.pathname), config)) {
@@ -1018,6 +1024,7 @@ function adFollowsVideo(index, every) {
         playerSlot,
         prerollDecision,
         pauseOverlayDecision,
+        continueAfterPlayerAd,
         interleave,
         adsInRange,
         popunderDecision,
