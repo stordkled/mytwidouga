@@ -132,9 +132,11 @@ async function handle(req, res) {
         }
         try {
             const startedAt = Date.now();
-            const board = await sources.fetchRanking(sourceId, period, { metric });
+            const page = url.searchParams.get('page');
+            const board = await sources.fetchRanking(sourceId, period, { metric, page });
             noteTiming(sourceId, board.cached ? 'ranking-cached' : 'ranking', startedAt);
-            // ?page=2,3,... is the infinite scroll's next page of the same board.
+            // ?page=2,3,... is the next upstream page (85po from=, Pornhub page=)
+            // or, for a single-board source, the next slice of that board.
             const result = sources.pageRanking(board, url.searchParams.get('page'));
             const count = result.videos.length;
             console.log(`[API] ${sourceId} ${result.period && result.period.id}${result.metric ? ` ${result.metric}` : ''} page=${result.page || 1} ok=${result.ok} videos=${count}${result.cached ? ' cached' : ''}${result.fallback ? ' fallback' : ''}`);

@@ -10,6 +10,9 @@ const sourceBar = document.getElementById('sourceBar');
 const periodNote = document.getElementById('periodNote');
 
 const STORAGE_SOURCE = 'shorts.source';
+// Set only when the user picks a site. A stored source without this flag
+// may be the old automatic default (Pornhub) and is not a choice.
+const STORAGE_SOURCE_EXPLICIT = 'shorts.source.explicit';
 const STORAGE_PERIOD = 'shorts.period.';
 const STORAGE_METRIC = 'shorts.metric.';
 const STORAGE_BOOKMARKS = 'shorts.bookmarks';
@@ -64,6 +67,11 @@ let rankingPage = 0;
 let rankingHasMore = false;
 let moreController = null;
 let feedGeneration = 0;
+// 85po only: after the upstream catalog ends, keep appending a reshuffle of
+// the videos already shown. `loopQueue` is the rest of the current pass.
+let rankingExhausted = false;
+let loopQueue = [];
+let loopPass = 0;
 
 // Liked videos (newest first), kept in memory and mirrored to localStorage.
 let bookmarks = Logic.loadBookmarks(bookmarkStorage(), STORAGE_BOOKMARKS);
@@ -236,7 +244,10 @@ function selectSource(source, remember) {
         ? saved
         : source.periods[0].id;
     currentMetric = Logic.pickMetric(source, localStorage.getItem(STORAGE_METRIC + source.id));
-    if (remember) localStorage.setItem(STORAGE_SOURCE, source.id);
+    if (remember) {
+        localStorage.setItem(STORAGE_SOURCE, source.id);
+        localStorage.setItem(STORAGE_SOURCE_EXPLICIT, '1');
+    }
 }
 
 function renderSourceBar() {
@@ -372,6 +383,30 @@ function stopMoreLoad() {
     feedGeneration += 1;
     if (moreController) moreController.abort();
     moreController = null;
+    rankingExhausted = false;
+    loopQueue = [];
+    loopPass = 0;
+}
+
+// One chunk of the reshuffled 85po catalog. The queue is rebuilt in the
+// current feed order each time a pass runs out, so the scroll never ends.
+function appendLoopChunk() {
+    if (loopQueue.length === 0) {
+        const collected = Logic.uniqueVideos(rankingVideos);
+        if (collected.length === 0) {
+            rankingHasMore = false;
+            rankingExhausted = false;
+            return;
+        }
+        loopPass += 1;
+        loopQueue = Logic.reshuffleLoop(collected, feedOrder, { pass: loopPass });
+    }
+    const chunk = loopQueue.splice(0, Logic.LOOP_CHUNK);
+    const start = videos.length;
+    videos = Logic.appendFeed(videos, chunk, 'ranking');
+    appendCards();
+    primeDirectPrebuffer(currentVideoIndex);
+    rankingHasMore = videos.length > start || loopQueue.length > 0;
 }
 
 function stopRankingLoad() {
@@ -393,6 +428,10 @@ function maybeLoadMore(index) {
 // are skipped (Logic.appendFeed). Cards on screen are left as they are.
 async function loadMoreVideos() {
     if (!currentSource || bookmarkMode) return;
+    if (rankingExhausted) {
+        appendLoopChunk();
+        return;
+    }
     const generation = feedGeneration;
     const source = currentSource;
     const page = rankingPage + 1;
@@ -409,6 +448,13 @@ async function loadMoreVideos() {
         }
         const pageVideos = (data.videos || []).map((video) => ({ ...video, _sourceId: source.id }));
         rankingPage = page;
+        if (data.loop) {
+            if (pageVideos.length) rankingVideos = Logic.uniqueVideos(rankingVideos.concat(pageVideos));
+            rankingExhausted = true;
+            rankingHasMore = true;
+            appendLoopChunk();
+            return;
+        }
         rankingHasMore = Boolean(data.hasMore) && pageVideos.length > 0;
         rankingVideos = Logic.uniqueVideos(rankingVideos.concat(pageVideos));
         const start = videos.length;
@@ -611,6 +657,8 @@ function orderButton() {
 // load is running, that load applies the new order when it renders.
 function applyFeedOrder() {
     if (bookmarkMode || isLoading || rankingVideos.length === 0) return;
+    loopQueue = [];
+    loopPass = 0;
     const fresh = rankingVideos.slice();
     videos = Logic.orderFeed(fresh, feedOrder);
     renderVideos(videos);
@@ -2090,11 +2138,20 @@ async function init() {
         sourcesRefreshedAt = Date.now();
         playbackConfig = data.playback || playbackConfig;
         if (Logic.barSources(sources).length === 0) throw new Error('ソースがありません');
-        const saved = localStorage.getItem(STORAGE_SOURCE);
+        const stored = localStorage.getItem(STORAGE_SOURCE);
+        const explicit = localStorage.getItem(STORAGE_SOURCE_EXPLICIT) === '1';
+        const migrated = Logic.migrateSavedSource(stored, explicit);
+        let saved = migrated.id;
+        // Pornhub saved only because it used to be the automatic feed.
+        if (migrated.clear) {
+            localStorage.removeItem(STORAGE_SOURCE);
+            saved = '';
+        }
         // A source the server no longer has (a removed adapter) or has
         // disabled is forgotten, so this browser opens on the default.
         if (saved && !sources.some((source) => source.id === saved && source.enabled !== false)) {
             localStorage.removeItem(STORAGE_SOURCE);
+            saved = '';
         }
         // A source hidden in config/sources.json is not offered, even if it
         // was the last one this browser used. With nothing saved: 85po.

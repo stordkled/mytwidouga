@@ -16,6 +16,8 @@
     // Infinite scroll: fetch the next page once the viewer is this close to
     // the end of the feed, unless one is already on its way.
     const LOAD_MORE_AHEAD = 3;
+    // How many already-seen 85po videos to append each time the catalog loops.
+    const LOOP_CHUNK = 24;
 
     function shouldLoadMore({ index, total, hasMore, loading }) {
         if (!hasMore || loading) return false;
@@ -46,6 +48,22 @@
     // the server no longer has (a removed source) or a hidden one falls
     // through to the default instead of failing.
     const DEFAULT_SOURCE_ID = '85po';
+    // Before explicit picks were recorded, the feed that got stored for a
+    // browser that never chose a site was Pornhub: it was first in the
+    // switcher and, while 85po was disabled, the only offered source.
+    const LEGACY_IMPLICIT_SOURCE_ID = 'pornhub';
+
+    // `explicit` is true only after the user picks a site (bar, swipe, keys).
+    // A stored Pornhub with no such pick is the old automatic default and
+    // must not keep the top page off 85po. Any other stored id was a switch
+    // away from that default, so it stays. `clear` means drop the stored id.
+    function migrateSavedSource(savedId, explicit) {
+        const saved = savedId ? String(savedId) : '';
+        if (!saved) return { id: '', clear: false };
+        if (explicit) return { id: saved, clear: false };
+        if (saved === LEGACY_IMPLICIT_SOURCE_ID) return { id: '', clear: true };
+        return { id: saved, clear: false };
+    }
 
     function initialSource(offered, savedId) {
         const list = offered || [];
@@ -846,7 +864,27 @@
     }
 
     function feedKey(video) {
-        return bookmarkKey((video && video._sourceId) || '', String(video && video.id));
+        const base = bookmarkKey((video && video._sourceId) || '', String(video && video.id));
+        const pass = video && Number(video._pass);
+        // A later 85po loop pass may show the same id again. Pass 0 is the
+        // first time through the catalog.
+        if (Number.isInteger(pass) && pass > 0) return `${base}\u0000${pass}`;
+        return base;
+    }
+
+    // The catalog 85po already delivered, in a new order, tagged with `pass`
+    // so appendFeed will add videos the viewer has already seen.
+    function reshuffleLoop(collected, order, options = {}) {
+        const pass = Number.isInteger(options.pass) && options.pass > 0 ? options.pass : 1;
+        const base = uniqueVideos(collected).map((video) => {
+            const copy = { ...video };
+            delete copy._pass;
+            return copy;
+        });
+        const ordered = pickFeedOrder(order) === 'ranking'
+            ? shuffleList(base, options.rng)
+            : weightedShuffle(base, feedWeights(base), options.rng);
+        return ordered.map((video) => ({ ...video, _pass: pass }));
     }
 
     // Drop malformed rows, repeats, and anything in `exclude` (keys from
@@ -1038,6 +1076,8 @@
         uniqueVideos,
         orderFeed,
         appendFeed,
+        LOOP_CHUNK,
+        reshuffleLoop,
         LOAD_MORE_AHEAD,
         shouldLoadMore,
         BOOKMARK_LIMIT,
@@ -1064,6 +1104,8 @@
         resolveUrl,
         barSources,
         DEFAULT_SOURCE_ID,
+        LEGACY_IMPLICIT_SOURCE_ID,
+        migrateSavedSource,
         initialSource,
         mergeSourceStatus,
         needsSourceRefresh,

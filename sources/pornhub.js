@@ -1,6 +1,7 @@
 const { loadHtml, cleanText, absUrl } = require('../lib/html');
 const { UA, getText, responseFailure } = require('../lib/http');
 const { withMirror, activeBase, embedTemplateFor, fillTemplate } = require('../lib/mirrors');
+const { normalizePage } = require('../lib/video');
 
 // Most-viewed boards. Pornhub's public listing is /video?o=mv with t=t|w|m
 // (today / week / month). There is no 3-day board. Logged-out sessions in some
@@ -8,6 +9,8 @@ const { withMirror, activeBase, embedTemplateFor, fillTemplate } = require('../l
 // that page so we don't present it as the ranking.
 //
 // Card markup (SELECTORS) matches the live pcVideoListItem component.
+// Only cards inside #videoCategory are the ranking. The same class is used
+// for sidebar, ad, and related blocks; those are not part of the list.
 // Playback is resolved per video from mediaDefinitions on the watch page,
 // which is HLS on *.phncdn.com. embedUrl is the iframe fallback.
 
@@ -46,6 +49,19 @@ function currentBase() {
     return activeBase('pornhub') || ORIGIN;
 }
 
+function hasVideoCategory(html) {
+    return /id\s*=\s*["']videoCategory["']/i.test(html || '');
+}
+
+function insideVideoCategory(node) {
+    let current = node;
+    while (current) {
+        if (typeof current.getAttribute === 'function' && current.getAttribute('id') === 'videoCategory') return true;
+        current = current.parentNode;
+    }
+    return false;
+}
+
 function listingIsRanking(html, finalUrl) {
     let path = '';
     try {
@@ -55,15 +71,28 @@ function listingIsRanking(html, finalUrl) {
     }
     if (!/^\/video(\/|$)/.test(path)) return false;
     if (/pageKeyStat\s*=\s*["']sfw_homepage["']/.test(html)) return false;
-    return html.includes('pcVideoListItem');
+    return hasVideoCategory(html) && html.includes('pcVideoListItem');
+}
+
+function rankingUrl(base, query, page) {
+    return `${base}/video?o=mv&${query}&page=${normalizePage(page)}`;
+}
+
+function emptyPage() {
+    const videos = [];
+    videos.pageExhausted = true;
+    return videos;
 }
 
 function parseListing(html, base = ORIGIN) {
     const root = loadHtml(html);
     const videos = [];
+    const seen = new Set();
     for (const card of root.querySelectorAll(SELECTORS.card)) {
+        if (!insideVideoCategory(card)) continue;
         const vkey = card.getAttribute('data-video-vkey');
-        if (!vkey) continue;
+        if (!vkey || seen.has(vkey)) continue;
+        seen.add(vkey);
         const titleEl = card.querySelector(SELECTORS.title);
         const link = card.querySelector(SELECTORS.link);
         const img = card.querySelector('img');
@@ -412,11 +441,12 @@ async function resolveEmbedPlayback(id, { directOnly = false } = {}) {
     return result;
 }
 
-async function fetchRanking(periodId) {
+async function fetchRanking(periodId, options = {}) {
     const period = PERIODS[periodId];
     if (!period) throw new Error(`pornhub has no period ${periodId}`);
+    const page = normalizePage(options.page);
     const { result } = await withMirror('pornhub', DEFAULT_BASES, async (base) => {
-        const url = `${base}/video?o=mv&${period.query}`;
+        const url = rankingUrl(base, period.query, page);
         const response = await getText(url, {
             timeout: 12000,
             headers: PAGE_HEADERS,
@@ -425,10 +455,16 @@ async function fetchRanking(periodId) {
         const failure = responseFailure(response);
         if (failure) throw new Error(failure);
         if (!listingIsRanking(response.text, response.url)) {
+            // A deep page with no list is the end of the board, not a mirror
+            // failure. Page 1 still has to be a real ranking.
+            if (page > 1) return emptyPage();
             throw new Error('redirected away from the ranking');
         }
         const videos = parseListing(response.text, base);
-        if (videos.length === 0) throw new Error('no ranking cards');
+        if (videos.length === 0) {
+            if (page > 1) return emptyPage();
+            throw new Error('no ranking cards');
+        }
         return videos;
     });
     return result;
@@ -468,12 +504,14 @@ module.exports = {
         return `${currentBase()}/`;
     },
     timeoutMs: 60000,
+    paged: true,
     fetchRanking,
     resolvePlayback,
     resolveEmbedPlayback,
     getEmbedUrl,
     parseListing,
     listingIsRanking,
+    rankingUrl,
     extractMediaDefinitions,
     pickMedia,
     rankMedia,
