@@ -12,11 +12,29 @@ const { servePornhubEmbed } = require('./lib/pornhub-embed');
 const { createContactService } = require('./lib/contact');
 const pages = require('./lib/pages');
 const ads = require('./src/ads');
+const { mediaOriginFor } = require('./lib/media-origin');
 
 const contact = createContactService();
 
 const PORT = process.env.PORT || 3000;
 const access = createAccessControl();
+
+// Relayed video can live on its own (DNS-only) host so the page's CDN proxy
+// never carries video bytes. Off unless MEDIA_ORIGIN is a valid origin, and
+// always off with a shared login (see lib/media-origin.js).
+const MEDIA_ORIGIN = mediaOriginFor(process.env, { accessEnabled: access.enabled });
+const MEDIA_HOST = MEDIA_ORIGIN ? new URL(MEDIA_ORIGIN).host : '';
+if (process.env.MEDIA_ORIGIN && !MEDIA_ORIGIN) {
+    console.warn('[Media] MEDIA_ORIGIN ignored (invalid, or a login is enabled); relaying on the page origin');
+}
+
+const RELAY_CORS = {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+    'Access-Control-Allow-Headers': 'Range',
+    'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges',
+    'Access-Control-Max-Age': '86400',
+};
 
 // Rolling server-side timings per source and stage, read from /api/status.
 // Only registered source ids are recorded, so a request cannot add labels.
@@ -99,7 +117,7 @@ async function handle(req, res) {
     }
 
     if (url.pathname === '/embed/pornhub') {
-        await servePornhubEmbed(req, res, url);
+        await servePornhubEmbed(req, res, url, { mediaOrigin: MEDIA_ORIGIN });
         return;
     }
 
@@ -118,7 +136,7 @@ async function handle(req, res) {
     }
 
     if (url.pathname === '/api/sources') {
-        sendJson(res, 200, { sources: sources.publicList(), playback: sources.playbackConfig() });
+        sendJson(res, 200, { sources: sources.publicList(), playback: { ...sources.playbackConfig(), mediaOrigin: MEDIA_ORIGIN } });
         return;
     }
 
@@ -213,6 +231,25 @@ async function handle(req, res) {
     }
 
     if (url.pathname === '/proxy/media' || url.pathname === '/proxy/playlist') {
+        // Cross-origin preflight from the page to the media host (hls.js with
+        // a Range header). Nothing is relayed for it.
+        if (req.method === 'OPTIONS') {
+            res.writeHead(204, { ...RELAY_CORS, 'Cache-Control': 'no-store' });
+            res.end();
+            return;
+        }
+        // A page loaded before the split (old main.js / service worker) still
+        // asks the page origin. Send it to the media host so video bytes do not
+        // go through the page's CDN proxy. 307 keeps the method and Range.
+        if (MEDIA_HOST && String(req.headers.host || '').toLowerCase() !== MEDIA_HOST.toLowerCase()) {
+            res.writeHead(307, {
+                Location: `${MEDIA_ORIGIN}${url.pathname}${url.search}`,
+                'Cache-Control': 'no-store',
+                'Access-Control-Allow-Origin': '*',
+            });
+            res.end();
+            return;
+        }
         const sourceId = url.searchParams.get('source') || '';
         const targetUrl = url.searchParams.get('url') || '';
         const source = sources.proxyView(sourceId);
@@ -229,7 +266,7 @@ async function handle(req, res) {
         }
         const forwarded = req.headers['x-forwarded-proto'];
         const proto = forwarded ? String(forwarded).split(',')[0].trim() : 'http';
-        const origin = req.headers.host ? `${proto}://${req.headers.host}` : '';
+        const origin = MEDIA_ORIGIN || (req.headers.host ? `${proto}://${req.headers.host}` : '');
         await proxyMedia(targetUrl, source, req, res, {
             playlistOnly,
             origin,
