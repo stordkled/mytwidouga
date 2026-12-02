@@ -7,6 +7,21 @@
     "maxCount": 1,
     "periodMinutes": 1440
   },
+  "player": {
+    "preroll": {
+      "enabled": true,
+      "countdownSec": 5,
+      "everyVideos": 3,
+      "periodMinutes": 0
+    },
+    "pause": {
+      "enabled": true
+    },
+    "postroll": {
+      "enabled": false,
+      "countdownSec": 5
+    }
+  },
   "sourceNetworks": {
     "85po": "juicyads",
     "default": "exoclick"
@@ -38,6 +53,33 @@
           "zoneId": "6117214",
           "width": 300,
           "height": 100
+        },
+        "preroll": {
+          "enabled": true,
+          "format": "exoclick-banner",
+          "scriptSrc": "https://a.magsrv.com/ad-provider.js",
+          "insClass": "eas6a97888e2",
+          "zoneId": "6117210",
+          "width": 300,
+          "height": 250
+        },
+        "pause": {
+          "enabled": true,
+          "format": "exoclick-banner",
+          "scriptSrc": "https://a.magsrv.com/ad-provider.js",
+          "insClass": "eas6a97888e2",
+          "zoneId": "6117210",
+          "width": 300,
+          "height": 250
+        },
+        "postroll": {
+          "enabled": true,
+          "format": "exoclick-banner",
+          "scriptSrc": "https://a.magsrv.com/ad-provider.js",
+          "insClass": "eas6a97888e2",
+          "zoneId": "6117210",
+          "width": 300,
+          "height": 250
         },
         "popunder": {
           "format": "exoclick-popunder",
@@ -71,6 +113,30 @@
           "zoneId": "1135926",
           "width": 300,
           "height": 100
+        },
+        "preroll": {
+          "enabled": true,
+          "format": "juicyads",
+          "scriptSrc": "https://poweredby.jads.co/js/jads.js",
+          "zoneId": "1135925",
+          "width": 300,
+          "height": 250
+        },
+        "pause": {
+          "enabled": true,
+          "format": "juicyads",
+          "scriptSrc": "https://poweredby.jads.co/js/jads.js",
+          "zoneId": "1135925",
+          "width": 300,
+          "height": 250
+        },
+        "postroll": {
+          "enabled": true,
+          "format": "juicyads",
+          "scriptSrc": "https://poweredby.jads.co/js/jads.js",
+          "zoneId": "1135925",
+          "width": 300,
+          "height": 250
         }
       }
     }
