@@ -248,6 +248,7 @@ function selectSource(source, remember) {
         localStorage.setItem(STORAGE_SOURCE, source.id);
         localStorage.setItem(STORAGE_SOURCE_EXPLICIT, '1');
     }
+    syncAdsSource();
 }
 
 function renderSourceBar() {
@@ -475,6 +476,7 @@ async function loadMoreVideos() {
 
 // Add a card for every video that has none yet, without touching the ones
 // already shown. Cards are in feed order, so the count is the next index.
+// Ad slides are not .video-card, so they never shift that index or paging.
 function appendCards() {
     const added = [];
     const start = videoFeed.querySelectorAll('.video-card').length;
@@ -483,10 +485,88 @@ function appendCards() {
         const card = createVideoCard(videos[index], index);
         videoFeed.appendChild(card);
         added.push(card);
+        mountInfeedAfter(index);
     }
     if (added.length === 0) return;
     if (feedObserver) added.forEach((card) => feedObserver.observe(card));
     setupEventListeners(added);
+}
+
+function clearInfeedAds() {
+    try {
+        videoFeed.querySelectorAll('.ad-card').forEach((card) => card.remove());
+    } catch { /* the videos stay */ }
+}
+
+// One ad after every Nth video (config `every`, default 6). Mounting runs
+// only after the shell is in the feed, and a thrown ad never stops paging.
+function mountInfeedAfter(index) {
+    const api = window.Ads;
+    if (!api || !adsRuntime) return;
+    try {
+        if (!api.adFollowsVideo(index, adsRuntime.every())) return;
+        adsRuntime.mountInfeed(videoFeed);
+    } catch { /* a broken ad cannot stop paging or playback */ }
+}
+
+function backfillInfeedAds() {
+    const api = window.Ads;
+    if (!api || !adsRuntime) return;
+    try {
+        const every = adsRuntime.every();
+        videoFeed.querySelectorAll('.video-card').forEach((card) => {
+            const index = Number(card.dataset.index);
+            if (!api.adFollowsVideo(index, every)) return;
+            const next = card.nextElementSibling;
+            if (next && next.classList.contains('ad-card')) return;
+            adsRuntime.mountInfeed(videoFeed, card);
+        });
+    } catch { /* the feed already on screen stays up */ }
+}
+
+function syncAdsSource() {
+    if (!adsRuntime || !currentSource) return;
+    try {
+        const before = adsRuntime.networkId();
+        adsRuntime.setSource(currentSource.id);
+        if (before !== adsRuntime.networkId()) clearInfeedAds();
+    } catch { /* keep the videos */ }
+}
+
+let adsRuntime = null;
+
+function bootAds() {
+    const api = window.Ads;
+    if (!api || typeof fetch !== 'function') return;
+    fetch('/api/ads')
+        .then((response) => (response && response.ok ? response.json() : null))
+        .then((payload) => {
+            if (!payload || !payload.config || payload.config.enabled !== true) return;
+            try {
+                const mobileQuery = window.matchMedia
+                    ? window.matchMedia('(max-width: 767px)')
+                    : { matches: false };
+                adsRuntime = api.createRuntime({
+                    config: payload.config,
+                    document,
+                    localStorage,
+                    sessionStorage,
+                    pathname: () => location.pathname,
+                    now: () => Date.now(),
+                    mobileQuery,
+                });
+                if (currentSource) adsRuntime.setSource(currentSource.id);
+                backfillInfeedAds();
+                if (mobileQuery.addEventListener) {
+                    mobileQuery.addEventListener('change', () => {
+                        try {
+                            if (adsRuntime) adsRuntime.sync();
+                        } catch { /* resize must not break playback */ }
+                    });
+                }
+            } catch { /* ads are optional */ }
+        })
+        .catch(() => {});
 }
 
 // `order` ('list' / 'random') switches the いいね一覧 mode and is saved;
@@ -811,7 +891,10 @@ function createVideoCard(video, index) {
 function renderVideos(list) {
     stopAll();
     videoFeed.replaceChildren();
-    list.slice(0, Logic.INITIAL_CARDS).forEach((video, index) => videoFeed.appendChild(createVideoCard(video, index)));
+    list.slice(0, Logic.INITIAL_CARDS).forEach((video, index) => {
+        videoFeed.appendChild(createVideoCard(video, index));
+        mountInfeedAfter(index);
+    });
     setupObserver();
     setupEventListeners();
     if (list.length > Logic.INITIAL_CARDS) scheduleCardFlush(CARD_FLUSH_MS);
@@ -1758,7 +1841,9 @@ function setupObserver() {
     if (feedObserver) feedObserver.disconnect();
     const observer = new IntersectionObserver((entries) => {
         entries.forEach((entry) => {
+            if (entry.target.classList.contains('ad-card')) return;
             const index = Number(entry.target.dataset.index);
+            if (!Number.isInteger(index)) return;
             if (entry.isIntersecting && entry.intersectionRatio >= 0.6) {
                 playCard(index);
                 maybeLoadMore(index);
@@ -2165,4 +2250,5 @@ async function init() {
     }
 }
 
+bootAds();
 init();
