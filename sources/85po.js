@@ -1,6 +1,7 @@
 const { loadHtml, cleanText, absUrl } = require('../lib/html');
 const { getText, responseFailure } = require('../lib/http');
 const { withMirror, activeBase, embedTemplateFor, fillTemplate } = require('../lib/mirrors');
+const { normalizePage } = require('../lib/video');
 
 // 85po is a KVS site. The popular board is /ja/most-popular/ and the period
 // switch is an async block, not a plain query string (the full page ignores
@@ -38,15 +39,28 @@ function currentBase() {
     return activeBase('85po') || 'https://www.85po.net';
 }
 
+function rankingUrl(base, sort, page) {
+    const from = normalizePage(page);
+    return `${base}/ja/most-popular/?mode=async&function=get_block&block_id=${BLOCK_ID}&sort_by=${sort}&from=${from}`;
+}
+
+function emptyPage() {
+    const videos = [];
+    videos.pageExhausted = true;
+    return videos;
+}
+
 function parseListing(html, base) {
     const root = loadHtml(html);
     const videos = [];
+    const seen = new Set();
     for (const card of root.querySelectorAll(SELECTORS.card)) {
         const link = card.querySelector(SELECTORS.link);
         if (!link) continue;
         const href = absUrl(link.getAttribute('href'), base + '/');
         const idMatch = href.match(/\/v\/(\d+)\.html/);
-        if (!idMatch) continue;
+        if (!idMatch || seen.has(idMatch[1])) continue;
+        seen.add(idMatch[1]);
         const img = card.querySelector(SELECTORS.thumb);
         const thumb = img?.getAttribute('data-original') || img?.getAttribute('data-webp') || '';
         videos.push({
@@ -87,16 +101,22 @@ function getEmbedUrl(video) {
     return `${base}/embed/${video.id}/`;
 }
 
-async function fetchRanking(periodId) {
+async function fetchRanking(periodId, options = {}) {
     const period = PERIODS[periodId];
     if (!period) throw new Error(`85po has no period ${periodId}`);
+    const page = normalizePage(options.page);
     const { result } = await withMirror('85po', DEFAULT_BASES, async (base) => {
-        const url = `${base}/ja/most-popular/?mode=async&function=get_block&block_id=${BLOCK_ID}&sort_by=${period.sort}`;
+        const url = rankingUrl(base, period.sort, page);
         const response = await getText(url, { timeout: 12000, referer: `${base}/ja/most-popular/` });
         const failure = responseFailure(response);
         if (failure) throw new Error(failure);
         const videos = parseListing(response.text, base);
-        if (videos.length === 0) throw new Error('no ranking cards');
+        // Page 1 with no cards is a broken mirror. A later empty page is the
+        // end of the catalog; the feed reshuffles and loops from there.
+        if (videos.length === 0) {
+            if (page > 1) return emptyPage();
+            throw new Error('no ranking cards');
+        }
         return videos;
     });
     return result;
@@ -129,11 +149,14 @@ module.exports = {
         return `${currentBase()}/`;
     },
     timeoutMs: 60000,
+    paged: true,
+    loops: true,
     fetchRanking,
     resolvePlayback,
     getEmbedUrl,
     parseListing,
     pickMp4,
+    rankingUrl,
     SELECTORS,
     PERIODS,
 };

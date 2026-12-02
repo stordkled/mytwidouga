@@ -109,15 +109,21 @@ test('twivideo cards become direct files', () => {
 
 test('pornhub listing parser and safe-for-work guard', () => {
     const html = `
-      <li class="pcVideoListItem" data-video-vkey="abc123">
-        <a href="/view_video.php?viewkey=abc123" title="Sample title"></a>
-        <img data-mediumthumb="https://pix.phncdn.com/t.jpg" src="https://pix.phncdn.com/t.jpg">
-        <a class="thumbnailTitle" title="Sample title">Sample title</a>
-        <span class="duration">1:23</span>
-        <span class="views"><var>10K</var></span>
-        <div class="usernameWrap"><a>Studio</a></div>
-      </li>`;
+      <li class="pcVideoListItem" data-video-vkey="sidebar">
+        <a href="/view_video.php?viewkey=sidebar" title="Sidebar"></a>
+      </li>
+      <ul id="videoCategory">
+        <li class="pcVideoListItem" data-video-vkey="abc123">
+          <a href="/view_video.php?viewkey=abc123" title="Sample title"></a>
+          <img data-mediumthumb="https://pix.phncdn.com/t.jpg" src="https://pix.phncdn.com/t.jpg">
+          <a class="thumbnailTitle" title="Sample title">Sample title</a>
+          <span class="duration">1:23</span>
+          <span class="views"><var>10K</var></span>
+          <div class="usernameWrap"><a>Studio</a></div>
+        </li>
+      </ul>`;
     const videos = pornhub.parseListing(html);
+    assert.equal(videos.length, 1);
     assert.equal(videos[0].id, 'abc123');
     assert.equal(videos[0].title, 'Sample title');
     assert.equal(videos[0].playback.kind, 'resolve');
@@ -202,12 +208,12 @@ test('tokyomotion cards and vsrc playback', () => {
 test('registry exposes the six sources in switcher order and only their periods', () => {
     const list = sources.list();
     assert.deepEqual(list.map((source) => source.id), [
-        'pornhub', '85po', 'twivideo', 'twikeep', 'tokyomotion', 'twihozon',
+        '85po', 'pornhub', 'twivideo', 'twikeep', 'tokyomotion', 'twihozon',
     ]);
     assert.equal(list.find((source) => source.id === 'twivideo').hidden, true, 'twivideo stays hidden');
     assert.equal(list.some((source) => source.id === 'missav'), false, 'MissAV stays removed');
     assert.deepEqual(list.filter((source) => !source.hidden).map((source) => source.id), [
-        'pornhub', '85po', 'twikeep', 'tokyomotion', 'twihozon',
+        '85po', 'pornhub', 'twikeep', 'tokyomotion', 'twihozon',
     ]);
     for (const source of list) {
         assert.ok(source.periods.length >= 1);

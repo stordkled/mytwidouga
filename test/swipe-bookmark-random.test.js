@@ -12,8 +12,8 @@ const read = (...parts) => fs.readFileSync(path.join(ROOT, ...parts), 'utf8');
 // Shaped like /api/sources: TwiKeep / Twihozon are disabled, twivideo is
 // hidden in config.
 const SOURCES = [
-    { id: 'pornhub', name: 'Pornhub', enabled: true, hidden: false },
     { id: '85po', name: '85po', enabled: true, hidden: false },
+    { id: 'pornhub', name: 'Pornhub', enabled: true, hidden: false },
     { id: 'tokyomotion', name: 'TokyoMotion', enabled: true, hidden: false },
     { id: 'twivideo', name: 'TwiVideo', enabled: true, hidden: true },
     { id: 'twikeep', name: 'TwiKeep', enabled: false, hidden: false },
@@ -27,12 +27,12 @@ function seq(values) {
 
 test('stepSource walks the offered sources and loops at both ends', () => {
     const offered = Logic.barSources(SOURCES, 'pornhub');
-    assert.deepEqual(offered.map((source) => source.id), ['pornhub', '85po', 'tokyomotion']);
-    assert.equal(Logic.stepSource(offered, 'pornhub', 1).id, '85po');
-    assert.equal(Logic.stepSource(offered, '85po', 1).id, 'tokyomotion');
-    assert.equal(Logic.stepSource(offered, 'tokyomotion', 1).id, 'pornhub', 'loops after the last');
-    assert.equal(Logic.stepSource(offered, 'pornhub', -1).id, 'tokyomotion', 'loops before the first');
-    assert.equal(Logic.stepSource(offered, 'tokyomotion', -1).id, '85po');
+    assert.deepEqual(offered.map((source) => source.id), ['85po', 'pornhub', 'tokyomotion']);
+    assert.equal(Logic.stepSource(offered, '85po', 1).id, 'pornhub');
+    assert.equal(Logic.stepSource(offered, 'pornhub', 1).id, 'tokyomotion');
+    assert.equal(Logic.stepSource(offered, 'tokyomotion', 1).id, '85po', 'loops after the last');
+    assert.equal(Logic.stepSource(offered, '85po', -1).id, 'tokyomotion', 'loops before the first');
+    assert.equal(Logic.stepSource(offered, 'tokyomotion', -1).id, 'pornhub');
 });
 
 test('stepSource never lands on a disabled or hidden source', () => {
@@ -53,7 +53,7 @@ test('stepSource edge cases: empty, single, unknown current', () => {
     assert.equal(Logic.stepSource(one, 'pornhub', 1), null, 'nothing else to go to');
     assert.equal(Logic.stepSource(one, 'pornhub', 0), null);
     const offered = Logic.barSources(SOURCES, 'pornhub');
-    assert.equal(Logic.stepSource(offered, 'gone', 1).id, 'pornhub');
+    assert.equal(Logic.stepSource(offered, 'gone', 1).id, '85po');
     assert.equal(Logic.stepSource(offered, 'gone', -1).id, 'tokyomotion');
 });
 
