@@ -449,6 +449,25 @@ body {
     font-weight: 500;
 }
 
+/* The source site's like count under the heart: muted and outlined, so it
+   never reads as the user's own いいね (which turns the icon pink). */
+.action-btn .source-likes {
+    margin-top: -2px;
+    padding: 0 6px;
+    border: 1px solid var(--glass-border);
+    border-radius: 8px;
+    font-size: 10px;
+    line-height: 16px;
+    color: var(--text-secondary);
+    font-weight: 500;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+}
+
+.action-btn .source-likes[hidden] {
+    display: none;
+}
+
 /* Like button */
 .action-btn.liked .btn-icon {
     background: rgba(255, 45, 85, 0.2);
