@@ -121,6 +121,12 @@ function parseListing(html, base = ORIGIN) {
     return videos;
 }
 
+function watchLikes(html) {
+    const count = loadHtml(html).querySelector('.ratingWrap .votesUp')?.getAttribute('data-rating');
+    const likes = Number(count);
+    return /^\d+$/.test(count || '') && Number.isSafeInteger(likes) ? likes : null;
+}
+
 function extractMediaDefinitions(html) {
     const key = '"mediaDefinitions":';
     const at = html.indexOf(key);
@@ -371,6 +377,7 @@ async function findPlayable(base, id, embedUrl = '', { directOnly = false } = {}
     const pageUrl = embedUrl || `${base}/view_video.php?viewkey=${id}`;
     const referer = `${base}/`;
     let cookie = PAGE_HEADERS.Cookie;
+    let likes = null;
     for (let attempt = 0; attempt < (embedUrl ? 1 : RESOLVE_ATTEMPTS); attempt += 1) {
         const response = await getText(pageUrl, {
             timeout: 12000,
@@ -379,6 +386,7 @@ async function findPlayable(base, id, embedUrl = '', { directOnly = false } = {}
         });
         const failure = responseFailure(response);
         if (failure) throw new Error(failure);
+        if (!embedUrl && likes == null) likes = watchLikes(response.text);
         cookie = mergeCookies(cookie, response.cookies);
         let file = null;
         let hls = null;
@@ -413,10 +421,10 @@ async function findPlayable(base, id, embedUrl = '', { directOnly = false } = {}
         const chosen = choosePlayable(file, hls);
         if (chosen) {
             console.log(`[pornhub] playable ${chosen.kind} on attempt ${attempt + 1} (${new URL(chosen.url).host})`);
-            return chosen;
+            return { media: chosen, likes };
         }
     }
-    return null;
+    return { media: null, likes };
 }
 
 function getEmbedUrl(video, base = currentBase()) {
@@ -434,7 +442,7 @@ async function resolveEmbedPlayback(id, { directOnly = false } = {}) {
     // request arrives. Try the configured mirrors again for the embed itself.
     const { result } = await withMirror('pornhub', DEFAULT_BASES, async (base) => {
         const embedUrl = getEmbedUrl({ id }, base);
-        const media = await findPlayable(new URL(embedUrl).origin, id, embedUrl, { directOnly });
+        const { media } = await findPlayable(new URL(embedUrl).origin, id, embedUrl, { directOnly });
         if (!media) throw new Error('No playable media in Pornhub embed');
         return media;
     });
@@ -473,13 +481,17 @@ async function fetchRanking(periodId, options = {}) {
 async function resolvePlayback(id) {
     if (!/^[a-zA-Z0-9]+$/.test(id)) throw new Error('Invalid Pornhub video id');
     const embedUrl = getEmbedUrl({ id });
+    let likes = null;
+    let playback;
     try {
         const { result } = await withMirror('pornhub', DEFAULT_BASES, async (base) => {
-            const media = await findPlayable(base, id);
+            const watched = await findPlayable(base, id);
+            likes = watched.likes ?? likes;
+            const { media } = watched;
             if (!media) throw new Error('no playable media');
             return media;
         });
-        return {
+        playback = {
             kind: result.kind,
             url: result.url,
             embedUrl,
@@ -488,8 +500,10 @@ async function resolvePlayback(id) {
         };
     } catch (err) {
         if (!embedUrl) throw err;
-        return { kind: 'embed', url: embedUrl, embedUrl, referer: `${currentBase()}/` };
+        playback = { kind: 'embed', url: embedUrl, embedUrl, referer: `${currentBase()}/` };
     }
+    if (likes != null) playback.stats = { likes };
+    return playback;
 }
 
 module.exports = {

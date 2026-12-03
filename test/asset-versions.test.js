@@ -76,9 +76,26 @@ function currentReferences() {
     return byAsset;
 }
 
+// The git index (and so Linux/production) stores LF. A Windows working tree
+// checked out with core.autocrlf has CRLF. Hash the LF form so the lock in
+// asset-versions.json matches on both; any other byte change still moves it.
+function toLf(bytes) {
+    const out = Buffer.alloc(bytes.length);
+    let n = 0;
+    for (let i = 0; i < bytes.length; i += 1) {
+        if (bytes[i] === 0x0d && bytes[i + 1] === 0x0a) continue;
+        out[n] = bytes[i];
+        n += 1;
+    }
+    return out.subarray(0, n);
+}
+
+function sha256Bytes(bytes) {
+    return crypto.createHash('sha256').update(toLf(bytes)).digest('hex');
+}
+
 function sha256(rel) {
-    const bytes = fs.readFileSync(path.join(ROOT, rel));
-    return crypto.createHash('sha256').update(bytes).digest('hex');
+    return sha256Bytes(fs.readFileSync(path.join(ROOT, rel)));
 }
 
 function cacheName(text) {
@@ -106,6 +123,18 @@ function maxBaseVersion(base, asset) {
 }
 
 describe('static asset cache versions', () => {
+    test('asset hashes are taken over LF bytes, so CRLF checkouts match but real edits do not', () => {
+        const lf = Buffer.from('a {\n  color: red;\n}\n', 'utf8');
+        const crlf = Buffer.from('a {\r\n  color: red;\r\n}\r\n', 'utf8');
+        const lfHex = crypto.createHash('sha256').update(lf).digest('hex');
+        assert.equal(sha256Bytes(lf), lfHex, 'LF input hashes to its plain sha256');
+        assert.equal(sha256Bytes(crlf), lfHex, 'CRLF input hashes like its LF form');
+        const edited = Buffer.from('a {\r\n  color: blue;\r\n}\r\n', 'utf8');
+        assert.notEqual(sha256Bytes(edited), lfHex, 'a real content change still moves the hash');
+        const loneCr = Buffer.from('a {\r  color: red;\r}\r', 'utf8');
+        assert.notEqual(sha256Bytes(loneCr), lfHex, 'only CRLF pairs are folded, not lone CR');
+    });
+
     test('every page uses one ?v= per /src asset, and the version tracks the bytes', () => {
         const byAsset = currentReferences();
         assert.ok(byAsset.size > 0, 'expected /src assets referenced with ?v=');

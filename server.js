@@ -31,7 +31,8 @@ if (process.env.MEDIA_ORIGIN && !MEDIA_ORIGIN) {
 const RELAY_CORS = {
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
-    'Access-Control-Allow-Headers': 'Range',
+// X-Preload marks an ahead-card HLS relay request (lib/proxy.js `warm`).
+    'Access-Control-Allow-Headers': 'Range, X-Preload',
     'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges',
     'Access-Control-Max-Age': '86400',
 };
@@ -269,6 +270,17 @@ async function handle(req, res) {
         const origin = MEDIA_ORIGIN || (req.headers.host ? `${proto}://${req.headers.host}` : '');
         await proxyMedia(targetUrl, source, req, res, {
             playlistOnly,
+            // `head=<s>` on a playlist: its opening segments go through the
+            // relay (see rewritePlaylist), only while the relay may serve
+            // media at all. Otherwise the playlist stays all-direct.
+            headSeconds: playlistOnly && mirrors.settings().fullProxyEnabled
+                ? Number(url.searchParams.get('head')) || 0
+                : 0,
+            // Ahead-card prefix preload: its own pool, never a stream slot.
+            prefix: !playlistOnly && url.searchParams.get('prefix') === '1',
+            // Ahead-card HLS requests warm the URLs the player reads later
+            // using the HLS preload pool (X-Preload: 1).
+            warm: !playlistOnly && req.headers['x-preload'] === '1',
             origin,
             onFirstByte: (ms) => timings.add(`${sourceId}:proxy-first-byte`, ms),
         });

@@ -80,6 +80,18 @@ function parseListing(html, base) {
     return videos;
 }
 
+function watchLikes(html) {
+    const scale = loadHtml(html).querySelector('.rating-container .scale[data-rating][data-votes]');
+    const rating = scale?.getAttribute('data-rating');
+    const votes = scale?.getAttribute('data-votes');
+    if (!/^\d+(?:\.\d+)?$/.test(rating || '') || !/^\d+$/.test(votes || '')) return null;
+    const average = Number(rating);
+    const total = Number(votes);
+    if (average > 5 || !Number.isSafeInteger(total)) return null;
+    // KVS stores a thumbs-up as 5 and a thumbs-down as 0.
+    return Math.round(average * total / 5);
+}
+
 function pickMp4(html) {
     const found = new Set();
     const pattern = /https?:\\?\/\\?\/[^"'\\\s]+?\.mp4\/?(?:\?[^"'\\\s]*)?/gi;
@@ -131,10 +143,12 @@ async function resolvePlayback(id) {
         if (failure) throw new Error(failure);
         const url = pickMp4(response.text);
         if (!url) throw new Error('no get_file MP4');
-        return { url, pageUrl };
+        return { url, pageUrl, likes: watchLikes(response.text) };
     });
     const embedUrl = getEmbedUrl({ id });
-    return { kind: 'file', url: result.url, embedUrl, referer: result.pageUrl || `${base}/` };
+    const playback = { kind: 'file', url: result.url, embedUrl, referer: result.pageUrl || `${base}/` };
+    if (result.likes != null) playback.stats = { likes: result.likes };
+    return playback;
 }
 
 module.exports = {

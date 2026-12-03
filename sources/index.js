@@ -181,6 +181,9 @@ function playbackConfig() {
         mode: global.playbackMode,
         fullProxyEnabled: global.fullProxyEnabled,
         maxProxyStreams: global.maxProxyStreams,
+        // Informational: the per-viewer relay cap (FeedLogic.relayStreamsPerViewer).
+        // Ahead-card relay prefixes use their own server pool, not these slots.
+        maxProxyStreamsPerClient: global.maxProxyStreamsPerClient,
         sources: Object.fromEntries(adapters.map((adapter) => [adapter.id, mirrors.playbackModeFor(adapter.id)])),
         startOffsets: Object.fromEntries(adapters.map((adapter) => [adapter.id, mirrors.startOffsetFor(adapter.id)])),
         thumbs: Object.fromEntries(adapters.map((adapter) => {

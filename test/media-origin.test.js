@@ -38,6 +38,46 @@ test('playlists rewritten with the media origin point every segment at the media
     assert.match(out, /^https:\/\/media\.example\/proxy\/media\?source=pornhub&url=[^\n]+seg-1\.ts$/m);
 });
 
+test('a head playlist relays only its opening ~10 s of segments through the media origin', () => {
+    const relay = (name) => `https://media.example/proxy/media?source=twivideo&url=${encodeURIComponent(`https://cdn.example/hls/${name}`)}`;
+    const body = ['#EXTM3U', '#EXT-X-PLAYLIST-TYPE:VOD', '#EXT-X-MAP:URI="init.mp4"',
+        '#EXTINF:4,', 's0.m4s', '#EXTINF:4,', 's1.m4s', '#EXTINF:4,', 's2.m4s', '#EXTINF:4,', 's3.m4s', '#EXT-X-ENDLIST'].join('\n');
+    const out = rewritePlaylist(body, 'https://cdn.example/hls/index.m3u8', 'twivideo', {
+        segmentMode: 'direct', origin: 'https://media.example', headSeconds: 10,
+    }).split('\n');
+    assert.equal(out[2], `#EXT-X-MAP:URI="${relay('init.mp4')}"`, 'the init segment comes first');
+    // Segments starting at 0, 4 and 8 s cover the first 10 s; 12 s stays direct.
+    assert.equal(out[4], relay('s0.m4s'));
+    assert.equal(out[6], relay('s1.m4s'));
+    assert.equal(out[8], relay('s2.m4s'));
+    assert.equal(out[10], 'https://cdn.example/hls/s3.m4s');
+    // Without headSeconds the playlist is unchanged: every segment direct.
+    const plain = rewritePlaylist(body, 'https://cdn.example/hls/index.m3u8', 'twivideo', { segmentMode: 'direct', origin: 'https://media.example' });
+    assert.doesNotMatch(plain, /proxy\/media/);
+    // A master playlist passes head on to its variants.
+    const master = rewritePlaylist('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nlow/index.m3u8', 'https://cdn.example/hls/master.m3u8', 'twivideo', {
+        segmentMode: 'direct', origin: 'https://media.example', headSeconds: 10,
+    });
+    assert.match(master, /\/proxy\/playlist\?source=twivideo&url=[^\n]+low%2Findex\.m3u8&head=10$/m);
+    // Capped, and meaningless in full-proxy mode (everything relays anyway).
+    const huge = rewritePlaylist(['#EXTM3U', ...Array.from({ length: 20 }, (_, i) => `#EXTINF:4,\ns${i}.ts`)].join('\n'),
+        'https://cdn.example/hls/index.m3u8', 'twivideo', { segmentMode: 'direct', origin: 'https://media.example', headSeconds: 9999 });
+    assert.equal((huge.match(/proxy\/media/g) || []).length, 8, '30 s at most');
+    const proxied = rewritePlaylist('#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nlow/index.m3u8', 'https://cdn.example/hls/master.m3u8', 'twivideo', {
+        segmentMode: 'proxy', origin: 'https://media.example', headSeconds: 10,
+    });
+    assert.doesNotMatch(proxied, /head=/);
+});
+
+test('server.js honours head= only on /proxy/playlist and only while the relay is on', () => {
+    const fs = require('fs');
+    const server = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8').replace(/\r\n/g, '\n');
+    assert.match(server, /headSeconds: playlistOnly && mirrors\.settings\(\)\.fullProxyEnabled\n\s+\? Number\(url\.searchParams\.get\('head'\)\) \|\| 0\n\s+: 0,/);
+    const proxy = fs.readFileSync(path.join(ROOT, 'lib', 'proxy.js'), 'utf8').replace(/\r\n/g, '\n');
+    assert.match(proxy, /headSeconds: options\.playlistOnly && playlistCacheable\(body\) \? options\.headSeconds : 0,/,
+        'a live window is never given a relayed head');
+});
+
 test('the Pornhub embed player relays through the media origin when one is set', () => {
     const playback = { kind: 'file', url: 'https://ev.phncdn.com/v.mp4' };
     assert.match(embedPlayerHtml(playback, 0, { mediaOrigin: 'https://media.example' }),
@@ -97,6 +137,10 @@ describe('server with MEDIA_ORIGIN', () => {
         const res = await request(server.port, { path: target, host: 'twishorts.example' });
         assert.equal(res.status, 307);
         assert.equal(res.headers.location, `https://media.example${target}`);
+        // A prefix preload keeps its marker across the redirect.
+        const prefix = await request(server.port, { path: `${target}&prefix=1`, host: 'twishorts.example' });
+        assert.equal(prefix.status, 307);
+        assert.equal(prefix.headers.location, `https://media.example${target}&prefix=1`);
         const playlist = await request(server.port, { path: '/proxy/playlist?source=85po&url=x', host: 'twishorts.example' });
         assert.equal(playlist.status, 307);
         assert.match(playlist.headers.location, /^https:\/\/media\.example\/proxy\/playlist\?/);
@@ -113,8 +157,40 @@ describe('server with MEDIA_ORIGIN', () => {
         assert.equal(res.status, 204);
         assert.equal(res.headers['access-control-allow-origin'], '*');
         assert.match(res.headers['access-control-allow-headers'], /Range/);
+        // The HLS warm-up mark on relay head segments.
+        assert.match(res.headers['access-control-allow-headers'], /X-Preload/);
         assert.match(res.headers['access-control-expose-headers'], /Content-Range/);
+        assert.match(res.headers['access-control-allow-methods'], /GET/);
     });
+
+    test('ahead-card preloads can read relay answers cross-origin, failures included', async () => {
+        // fetch() from the page to the media host must see the status of a
+        // refused request so the preload skips quietly instead of retrying.
+        const res = await request(server.port, { path: '/proxy/media?source=85po', host: 'media.example' });
+        assert.equal(res.status, 400);
+        assert.equal(res.headers['access-control-allow-origin'], '*');
+        const playlist = await request(server.port, { path: '/proxy/playlist?source=85po', host: 'media.example' });
+        assert.equal(playlist.headers['access-control-allow-origin'], '*');
+    });
+});
+
+test('ahead-card preloads use the player\'s relay URL builder on the media origin', () => {
+    const Logic = require('../src/feed-logic');
+    const origin = Logic.relayOriginFrom({ mediaOrigin: 'https://media.twishorts.stream' });
+    const target = Logic.preloadTarget({
+        mode: 'proxy',
+        playback: { kind: 'file', url: 'https://cdn.example/v.mp4' },
+        sourceId: 'tokyomotion',
+        origin,
+        maxProxyStreams: 3,
+        maxProxyStreamsPerClient: 3,
+    });
+    assert.match(target.url, /^https:\/\/media\.twishorts\.stream\/proxy\/media\?source=tokyomotion&url=/);
+    // The preload asks the media origin directly, marked as a prefix so the
+    // relay serves it from its own pool (never a playback stream slot).
+    assert.equal(target.fetchUrl, `${target.url}&prefix=1`);
+    assert.match(target.fetchUrl, /^https:\/\/media\.twishorts\.stream\/proxy\/media\?/);
+    assert.equal(Logic.relayUrl('', 'media', 'x', 'https://cdn.example/v.mp4').startsWith('/proxy/media?'), true, 'no MEDIA_ORIGIN: same origin, as before');
 });
 
 describe('server without MEDIA_ORIGIN (default)', () => {
@@ -125,6 +201,8 @@ describe('server without MEDIA_ORIGIN (default)', () => {
     test('relay stays on the page origin', async () => {
         const sourcesRes = await request(server.port, { path: '/api/sources' });
         assert.equal(JSON.parse(sourcesRes.body).playback.mediaOrigin, '');
+        // Ahead-card relay preloads check the per-viewer relay limit.
+        assert.ok(JSON.parse(sourcesRes.body).playback.maxProxyStreamsPerClient >= 1);
         const res = await request(server.port, { path: '/proxy/media?source=85po', host: 'twishorts.example' });
         assert.equal(res.status, 400);
         assert.equal(res.headers.location, undefined);
