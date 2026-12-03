@@ -12,6 +12,11 @@
         juicyads: 'https://poweredby.jads.co/js/jads.js',
         'exoclick-popunder': 'https://a.pemsrv.com/popunder1000.js',
     };
+    // jads.js paints window.adsbyjuicy inside Fe() once, at evaluation, and
+    // does not hook Array.push. Give that pass a moment, then fill anything
+    // it left blank.
+    const JUICY_FILL_MS = 50;
+    const JUICY_ADSHOW = 'https://poweredby.jads.co/adshow.php?adzone=';
 
     function envToken(value) {
         return String(value || '').toUpperCase().replace(/[^A-Z0-9]/g, '_');
@@ -556,13 +561,144 @@ function adFollowsVideo(index, every) {
         } catch { /* text is enough */ }
     }
 
-    function hasScript(doc, src) {
-        if (!doc || !src || typeof doc.querySelectorAll !== 'function') return false;
+    function findScript(doc, src) {
+        if (!doc || !src || typeof doc.querySelectorAll !== 'function') return null;
         const nodes = doc.querySelectorAll('script');
         for (const node of nodes) {
-            if (node.src === src || (node.getAttribute && node.getAttribute('src') === src)) return true;
+            if (node.src === src || (node.getAttribute && node.getAttribute('src') === src)) return node;
         }
-        return false;
+        return null;
+    }
+
+    function hasScript(doc, src) {
+        return Boolean(findScript(doc, src));
+    }
+
+    function viewOf(doc) {
+        try {
+            if (doc && doc.defaultView) return doc.defaultView;
+        } catch { /* a detached document has no view */ }
+        if (typeof window !== 'undefined') return window;
+        return null;
+    }
+
+    function juicyScript(doc) {
+        return findScript(doc, FORMAT_SCRIPTS.juicyads);
+    }
+
+    // The loader script is still in flight. Filling now races its own iframe.
+    function juicyLoaderPending(doc) {
+        const script = juicyScript(doc);
+        return Boolean(script && !script.__juicySettled);
+    }
+
+    // Fe() is the loader's process function (assigned without var, so it is
+    // global once jads.js has evaluated). Replay it for zones pushed later.
+    function retriggerJuicy(doc) {
+        const win = viewOf(doc);
+        if (!win || typeof win.Fe !== 'function') return;
+        try {
+            win.Fe();
+        } catch { /* the iframe fallback covers a throw */ }
+    }
+
+    function juicyCanReplay(doc) {
+        if (juicyScript(doc) && juicyScript(doc).__juicySettled) return true;
+        const win = viewOf(doc);
+        return Boolean(win && typeof win.Fe === 'function');
+    }
+
+    function watchJuicyLoader(doc, script) {
+        if (!script || script.__juicyWatch) return;
+        script.__juicyWatch = true;
+        const settle = (failed) => {
+            if (script.__juicySettled) return;
+            script.__juicySettled = true;
+            if (failed) script.__juicyFailed = true;
+            retriggerJuicy(doc);
+            scheduleJuicyBackfill(doc);
+        };
+        if (script.addEventListener) {
+            script.addEventListener('load', () => settle(false));
+            script.addEventListener('error', () => settle(true));
+        }
+    }
+
+    function juicyInsOpen(ins) {
+        if (!ins || !ins.parentNode) return false;
+        try {
+            if (typeof ins.querySelector === 'function' && ins.querySelector('iframe')) return false;
+        } catch { /* treat a broken node as open and let the append fail closed */ }
+        if (ins.children && ins.children.length) return false;
+        return true;
+    }
+
+    function fillJuicyIframe(doc, ins) {
+        if (!juicyInsOpen(ins) || !doc || typeof doc.createElement !== 'function') return;
+        const zone = zoneNumber(ins.id || (ins.getAttribute && ins.getAttribute('id')));
+        if (!zone) return;
+        const width = positiveInt(ins.getAttribute && ins.getAttribute('data-width'), 0);
+        const height = positiveInt(ins.getAttribute && ins.getAttribute('data-height'), 0);
+        const frame = doc.createElement('iframe');
+        const src = `${JUICY_ADSHOW}${zone}`;
+        frame.src = src;
+        if (frame.setAttribute) {
+            frame.setAttribute('src', src);
+            frame.setAttribute('data-ad-fallback', zone);
+            frame.setAttribute('frameborder', '0');
+            frame.setAttribute('scrolling', 'no');
+            frame.setAttribute('marginwidth', '0');
+            frame.setAttribute('marginheight', '0');
+            if (width) frame.setAttribute('width', String(width));
+            if (height) frame.setAttribute('height', String(height));
+        }
+        if (frame.style) {
+            frame.style.border = '0';
+            if (width) frame.style.width = `${width}px`;
+            if (height) frame.style.height = `${height}px`;
+        }
+        try {
+            ins.appendChild(frame);
+        } catch { /* the slide stays empty rather than throwing into the feed */ }
+    }
+
+    function fillEmptyJuicy(doc) {
+        if (!doc || juicyLoaderPending(doc) || typeof doc.querySelectorAll !== 'function') return;
+        const nodes = doc.querySelectorAll('ins');
+        for (const ins of nodes) {
+            const width = ins.getAttribute && ins.getAttribute('data-width');
+            const id = ins.id || (ins.getAttribute && ins.getAttribute('id'));
+            if (width == null || !zoneNumber(id)) continue;
+            fillJuicyIframe(doc, ins);
+        }
+    }
+
+    function scheduleJuicyBackfill(doc) {
+        const timer = typeof setTimeout === 'function' ? setTimeout : null;
+        if (!timer) {
+            fillEmptyJuicy(doc);
+            return;
+        }
+        timer(() => {
+            try {
+                fillEmptyJuicy(doc);
+            } catch { /* a missed creative must not break the feed */ }
+        }, JUICY_FILL_MS);
+    }
+
+    // Push, then replay the loader if it has already walked the queue.
+    // The same replay runs from the loader's load listener.
+    function queueJuicyZone(doc, slot) {
+        const numeric = zoneNumber(slot && slot.zoneId);
+        const win = viewOf(doc);
+        if (win && numeric) {
+            try {
+                if (!Array.isArray(win.adsbyjuicy)) win.adsbyjuicy = [];
+                win.adsbyjuicy.push({ adzone: Number(numeric) });
+            } catch { /* the fallback iframe does not need the queue */ }
+        }
+        if (juicyCanReplay(doc)) retriggerJuicy(doc);
+        scheduleJuicyBackfill(doc);
     }
 
     function externalScript(doc, src, attrs, hooks) {
@@ -614,6 +750,7 @@ function adFollowsVideo(index, every) {
             if (src && !hasScript(doc, src)) {
                 const loader = externalScript(doc, src, { type: 'text/javascript', 'data-cfasync': 'false' }, hooks);
                 armWriteSlot(doc, loader);
+                watchJuicyLoader(doc, loader);
                 parent.appendChild(loader);
             }
             const ins = doc.createElement('ins');
@@ -630,6 +767,7 @@ function adFollowsVideo(index, every) {
             const numeric = zoneNumber(slot.zoneId);
             setScriptCode(push, `(adsbyjuicy = window.adsbyjuicy || []).push({'adzone':${numeric}});`);
             parent.appendChild(push);
+            queueJuicyZone(doc, slot);
             return;
         }
         if (slot.format === 'exoclick-popunder') mountPopunder(doc, slot);

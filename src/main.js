@@ -558,6 +558,9 @@ function syncAdsSource() {
         const before = adsRuntime.networkId();
         adsRuntime.setSource(currentSource.id);
         if (before !== adsRuntime.networkId()) clearInfeedAds();
+        // A network change removes the old slides. Put the new ones back
+        // into the feed that is already on screen.
+        backfillInfeedAds();
     } catch { /* keep the videos */ }
 }
 
@@ -3293,6 +3296,46 @@ function typingTarget(target) {
     return /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName || '');
 }
 
+// cardAt() is the video at a feed index, so it steps over .ad-card slides.
+// Arrow keys follow the snap list instead, including those ad slides.
+function feedSlides() {
+    const nodes = videoFeed.querySelectorAll('.video-card, .ad-card');
+    const slides = [];
+    for (let i = 0; i < nodes.length; i += 1) slides.push(nodes[i]);
+    return slides;
+}
+
+function visibleSlideIndex(slides) {
+    const rootTop = videoFeed.getBoundingClientRect ? videoFeed.getBoundingClientRect().top : 0;
+    let best = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < slides.length; i += 1) {
+        const slide = slides[i];
+        const top = slide.getBoundingClientRect ? slide.getBoundingClientRect().top : 0;
+        const dist = Math.abs(top - rootTop);
+        if (dist < bestDist) {
+            best = i;
+            bestDist = dist;
+        }
+    }
+    return best;
+}
+
+function scrollFeedBy(direction) {
+    try {
+        const slides = feedSlides();
+        if (slides.length) {
+            const next = slides[visibleSlideIndex(slides) + direction];
+            if (next && next.scrollIntoView) {
+                next.scrollIntoView({ behavior: 'smooth' });
+                return;
+            }
+        }
+    } catch { /* fall through to the video card */ }
+    const card = cardAt(currentVideoIndex + direction);
+    if (card && card.scrollIntoView) card.scrollIntoView({ behavior: 'smooth' });
+}
+
 document.addEventListener('keydown', (event) => {
     // Shift+←/→ switches the site (← previous, → next, looping); plain ←/→
     // still seeks below.
@@ -3305,12 +3348,10 @@ document.addEventListener('keydown', (event) => {
     }
     if (event.key === 'ArrowDown' || event.key === 'j') {
         event.preventDefault();
-        const next = cardAt(currentVideoIndex + 1);
-        if (next) next.scrollIntoView({ behavior: 'smooth' });
+        scrollFeedBy(1);
     } else if (event.key === 'ArrowUp' || event.key === 'k') {
         event.preventDefault();
-        const prev = cardAt(currentVideoIndex - 1);
-        if (prev) prev.scrollIntoView({ behavior: 'smooth' });
+        scrollFeedBy(-1);
     } else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
         if (seekCurrentBy(event.key === 'ArrowLeft' ? -Logic.SEEK_STEP : Logic.SEEK_STEP)) event.preventDefault();
     } else if (event.key === ' ') {

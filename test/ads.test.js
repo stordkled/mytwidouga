@@ -475,6 +475,139 @@ describe('ads placement', () => {
         assert.equal(safe.mountInfeed({}), null);
     });
 
+    function juicyLoaderNode(doc) {
+        return doc.querySelectorAll('script').find((node) => /jads\.js/.test(node.src || ''));
+    }
+
+    function fireScript(node, type) {
+        for (const fn of (node && node.listeners && node.listeners[type]) || []) fn();
+    }
+
+    function videoHosts(doc) {
+        const feed = doc.createElement('div');
+        doc.body.appendChild(feed);
+        const cards = [];
+        for (let i = 0; i < 3; i += 1) {
+            const card = doc.createElement('div');
+            feed.appendChild(card);
+            cards.push(card);
+        }
+        return { feed, cards };
+    }
+
+    // The real loader paints whatever is queued, then forgets later pushes.
+    // Fe() still paints an ins that is still empty, which is what a replay needs.
+    function installJuicyLoader(win, doc, paint) {
+        let calls = 0;
+        win.Fe = () => {
+            calls += 1;
+            if (!paint) return;
+            const queue = Array.isArray(win.adsbyjuicy) ? win.adsbyjuicy : [];
+            for (let i = 0; i < queue.length; i += 1) {
+                const item = queue[i];
+                if (!item || item.adzone == null) continue;
+                const zone = String(item.adzone);
+                const nodes = doc.querySelectorAll('ins');
+                for (let n = 0; n < nodes.length; n += 1) {
+                    const ins = nodes[n];
+                    if (String(ins.id) !== zone || ins.querySelector('iframe')) continue;
+                    const frame = doc.createElement('iframe');
+                    frame.setAttribute('src', `https://poweredby.jads.co/adshow.php?adzone=${zone}`);
+                    frame.setAttribute('data-filled-by', 'loader');
+                    ins.appendChild(frame);
+                    break;
+                }
+            }
+        };
+        return () => calls;
+    }
+
+    async function waitFor(read) {
+        const start = Date.now();
+        let value = read();
+        while (!value && Date.now() - start < 1000) {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+            value = read();
+        }
+        return value;
+    }
+
+    test('an in-feed juicy slot fills after the sticky loader has already run', () => {
+        const config = Ads.loadConfig({ env: {} });
+        const doc = fakeDocument();
+        const win = { adsbyjuicy: [] };
+        doc.defaultView = win;
+        const runtime = runtimeFor(config, doc, { mobile: true });
+        runtime.setSource('85po');
+        const loader = juicyLoaderNode(doc);
+        assert.ok(loader);
+        const calls = installJuicyLoader(win, doc, true);
+        // jads.js processes the queue once, here just the sticky banner, and
+        // does not replace Array.push.
+        win.Fe();
+        const sticky = doc.querySelector('.ad-sticky');
+        assert.ok(sticky);
+        const stickyFrame = sticky.querySelector('ins').querySelector('iframe');
+        assert.equal(stickyFrame.getAttribute('data-filled-by'), 'loader');
+        assert.equal(stickyFrame.getAttribute('src'), 'https://poweredby.jads.co/adshow.php?adzone=1135926');
+        assert.equal(win.adsbyjuicy.push, Array.prototype.push);
+        fireScript(loader, 'load');
+
+        const { feed, cards } = videoHosts(doc);
+        const before = calls();
+        const first = runtime.mountInfeed(feed, cards[0]);
+        const second = runtime.mountInfeed(feed, cards[1]);
+        const frameA = first.querySelector('iframe');
+        const frameB = second.querySelector('iframe');
+        assert.ok(frameA);
+        assert.ok(frameB);
+        assert.notEqual(frameA, frameB);
+        assert.equal(frameA.getAttribute('data-filled-by'), 'loader');
+        assert.equal(frameB.getAttribute('data-filled-by'), 'loader');
+        assert.equal(frameA.getAttribute('src'), 'https://poweredby.jads.co/adshow.php?adzone=1135925');
+        assert.equal(frameB.getAttribute('src'), 'https://poweredby.jads.co/adshow.php?adzone=1135925');
+        assert.equal(first.querySelector('ins').id, '1135925');
+        assert.equal(second.querySelector('ins').id, '1135925');
+        assert.ok(calls() >= before + 2);
+
+        const main = fs.readFileSync(path.join(ROOT, 'src', 'main.js'), 'utf8');
+        assert.match(main, /adsRuntime\.setSource\(currentSource\.id\);[\s\S]*?clearInfeedAds\(\);[\s\S]*?backfillInfeedAds\(\);/);
+        assert.match(main, /function scrollFeedBy\(direction\)/);
+    });
+
+    test('a second late juicy slot fills when the loader will not paint again', async () => {
+        const config = Ads.loadConfig({ env: {} });
+        const doc = fakeDocument();
+        const win = { adsbyjuicy: [] };
+        doc.defaultView = win;
+        const runtime = runtimeFor(config, doc, { mobile: true });
+        runtime.setSource('85po');
+        const loader = juicyLoaderNode(doc);
+        installJuicyLoader(win, doc, false);
+        fireScript(loader, 'load');
+        const { feed, cards } = videoHosts(doc);
+        const first = runtime.mountInfeed(feed, cards[0]);
+        const second = runtime.mountInfeed(feed, cards[1]);
+        assert.equal(first.querySelector('iframe'), null);
+        assert.equal(second.querySelector('iframe'), null);
+        const frameA = await waitFor(() => first.querySelector('iframe'));
+        const frameB = second.querySelector('iframe');
+        assert.ok(frameA);
+        assert.ok(frameB);
+        assert.notEqual(frameA, frameB);
+        const src = 'https://poweredby.jads.co/adshow.php?adzone=1135925';
+        assert.equal(frameA.getAttribute('src'), src);
+        assert.equal(frameB.getAttribute('src'), src);
+        assert.equal(frameA.getAttribute('width'), '300');
+        assert.equal(frameA.getAttribute('height'), '250');
+        assert.equal(frameB.getAttribute('width'), '300');
+        assert.equal(frameB.getAttribute('height'), '250');
+        assert.equal(frameA.style.width, '300px');
+        assert.equal(frameA.style.height, '250px');
+        assert.equal(frameA.getAttribute('data-ad-fallback'), '1135925');
+        assert.equal(frameB.getAttribute('data-ad-fallback'), '1135925');
+    });
+
     test('a late document.write cannot replace the page', () => {
         const doc = fakeDocument();
         const keep = doc.createElement('div');
