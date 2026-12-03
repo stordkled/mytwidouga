@@ -236,7 +236,7 @@ The last site and its period are stored in `localStorage`. `DEFAULT_SOURCE_ID` i
 
 **ブクマ（いいね一覧）**: ♥ (or a double tap) saves the video in `localStorage` (`shorts.bookmarks`: source, id, page URL, title, thumbnail, liked time, and the original `playback` object for the usual ladder), newest first, at most 500 (the oldest is dropped; a full or broken storage trims or is ignored instead of crashing). The ブクマ button at the right of the site bar plays them in the same vertical feed; a video that no longer plays is skipped with a note but stays in the list until you tap ♥ again, and the bottom bar returns to the ranking.
 
-The source's like count appears under ♥ as `元 3,900` or `元 1.2万` when `stats.likes` is available. Playback resolution reads 85po's vote data and Pornhub's thumbs-up count from the watch pages it already fetches. Tapping ♥ toggles your own いいね.
+The number under ♥ is one combined figure: the user's own like (1 if this browser bookmarked the video, otherwise 0) plus the source count, or 0 when the source has none, shown as `3,901` or `1.2万`. Playback resolution still reads 85po's vote data and Pornhub's thumbs-up count from the watch pages it already fetches. Tapping ♥ toggles your own like but does not change the stored source count.
 
 **下部のブクマ入口**: the bottom bar also has a ブクマ button (with the count) next to the period buttons; it opens the same いいね一覧. The header button stays.
 
