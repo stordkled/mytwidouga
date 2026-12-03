@@ -55,10 +55,16 @@
  * - fetch() needs CORS and Range (a 206). Without them (or on a 200 that
  *   ignored Range) the card is marked failed, skipped quietly, and plays
  *   through the normal ladder.
+ * - 85po progressive MP4s are the exception: the CDN does not allow
+ *   fetch(), so the next FeedLogic.HIDDEN_VIDEO_PRELOAD_AHEAD (2) cards
+ *   are warmed with a hidden <video preload="auto"> using the same CDN
+ *   URL playback uses. Those elements are muted, never played, and
+ *   recycled when the viewer advances. This path never uses the media
+ *   relay. Cards further ahead (3-5) are left alone rather than fetch()'d.
  * - describe() (which may call /api/resolve) gets its own AbortSignal, so
  *   a swipe or feed switch frees its queue place too.
  * - cancelPending() (an in-feed ad on screen) aborts what is still running
- *   and keeps finished prefixes.
+ *   and keeps finished prefixes. Hidden 85po videos are released too.
  *
  * Tradeoffs:
  * - The blob is only a prefix. After the viewer stays 3 seconds, that one
@@ -570,6 +576,53 @@
     // Puts a finished prefix on its element, unless the element already has
     // another source (a full URL the ladder started). Returns true when the
     // element now plays the blob.
+    function usesHiddenVideoPreload(info) {
+        return feedLogic().usesHiddenVideoPreload(info);
+    }
+
+    function styleHiddenVideo(el, preload) {
+        if (!el) return;
+        if (el.style) {
+            el.style.cssText = 'position:fixed;width:1px;height:1px;left:-9999px;bottom:0;opacity:0;pointer-events:none;';
+        }
+        if (typeof el.setAttribute === 'function') {
+            el.setAttribute('muted', '');
+            el.setAttribute('playsinline', '');
+            el.setAttribute('webkit-playsinline', '');
+            el.setAttribute('aria-hidden', 'true');
+            el.setAttribute('tabindex', '-1');
+            el.setAttribute('referrerpolicy', 'no-referrer');
+            el.setAttribute('preload', preload || 'auto');
+        }
+        el.muted = true;
+        el.defaultMuted = true;
+        el.autoplay = false;
+        el.controls = false;
+        el.playsInline = true;
+        el.preload = preload || 'auto';
+        el.tabIndex = -1;
+        if ('referrerPolicy' in el) el.referrerPolicy = 'no-referrer';
+        el.disablePictureInPicture = true;
+    }
+
+    // Pause, drop the resource, and detach. Never leaves audio running.
+    function releaseHiddenVideo(el) {
+        if (!el) return;
+        try {
+            if (!el.paused && typeof el.pause === 'function') el.pause();
+        } catch { /* already idle */ }
+        if (typeof el.removeAttribute === 'function') el.removeAttribute('src');
+        else if ('src' in el) el.src = '';
+        el.preload = 'none';
+        try {
+            if (typeof el.load === 'function') el.load();
+        } catch { /* nothing to abort */ }
+        const parent = el.parentNode;
+        if (parent && typeof parent.removeChild === 'function') {
+            try { parent.removeChild(el); } catch { /* already detached */ }
+        }
+    }
+
     function attachBlob(media, slot) {
         if (!media || !slot || !slot.blobUrl) return false;
         const currentSrc = media.getAttribute('src');
@@ -603,6 +656,36 @@
         const relayLimiter = createLimiter(feedLogic().PRELOAD_RELAY_CONCURRENCY);
         // Full-relay HLS and relay head warm-ups share one slot per viewer.
         const warmLimiter = createLimiter(1);
+        const documentImpl = (deps && deps.document)
+            || (typeof document !== 'undefined' ? document : null);
+        // Released hidden <video> elements, reused for the next 85po cards.
+        const hiddenPool = [];
+
+        function acquireHiddenVideo(url, preload) {
+            if (!documentImpl || typeof documentImpl.createElement !== 'function' || !url) return null;
+            let el = hiddenPool.pop() || documentImpl.createElement('video');
+            styleHiddenVideo(el, preload || 'auto');
+            el.src = url;
+            if (typeof el.setAttribute === 'function') el.setAttribute('src', url);
+            const host = documentImpl.body || documentImpl.documentElement;
+            if (host && typeof host.appendChild === 'function' && el.parentNode !== host) {
+                host.appendChild(el);
+            }
+            // Never play(): preload="auto" is enough, and play() could
+            // become audible or take audio focus.
+            return el;
+        }
+
+        function recycleHiddenVideo(el) {
+            if (!el) return;
+            releaseHiddenVideo(el);
+            const limit = feedLogic().HIDDEN_VIDEO_PRELOAD_AHEAD;
+            if (hiddenPool.length < limit) hiddenPool.push(el);
+        }
+
+        function clearHiddenPool() {
+            while (hiddenPool.length) releaseHiddenVideo(hiddenPool.pop());
+        }
         // A busy server (429/503) drops the slot; this many later syncs are
         // scheduled by the session itself (BUSY_RETRY_MS apart) so the card
         // does not wait for the viewer to swipe before it is asked again.
@@ -660,6 +743,10 @@
             // Held HLS segments are freed, not just uncounted: a card that
             // still references this slot must not keep them alive.
             if (slot.held && typeof slot.held.clear === 'function') slot.held.clear();
+            if (slot.hiddenVideo) {
+                recycleHiddenVideo(slot.hiddenVideo);
+                slot.hiddenVideo = null;
+            }
             slot.bytes = 0;
             slot.reserved = 0;
             slots.delete(index);
@@ -987,6 +1074,7 @@
                 stopBusyRetry();
                 abortLookups();
                 for (const index of [...slots.keys()]) drop(index);
+                clearHiddenPool();
             },
             // Something else took the screen (an in-feed ad): abort every
             // fetch and lookup still running and let queued work fall
@@ -999,6 +1087,11 @@
                 stopBusyRetry();
                 abortLookups();
                 for (const [index, slot] of [...slots]) {
+                    // Hidden 85po videos keep loading until they are released.
+                    if (slot.strategy === 'element' || slot.hiddenVideo) {
+                        drop(index);
+                        continue;
+                    }
                     // A 2g metadata load is a fetch still running too.
                     if (slot.action === 'metadata') {
                         clearSlotMedia(slot.media, slot);
@@ -1101,6 +1194,45 @@
                         finish(null);
                         return;
                     }
+                    if (usesHiddenVideoPreload(info)) {
+                        const previous = slots.get(action.index);
+                        if (previous && previous.url !== info.url) {
+                            drop(action.index);
+                        }
+                        const keptElement = slots.get(action.index);
+                        if (keptElement && keptElement.hiddenVideo && keptElement.url === info.url) {
+                            keptElement.action = 'metadata';
+                            if (keptElement.hiddenVideo.preload !== 'metadata') {
+                                keptElement.hiddenVideo.preload = 'metadata';
+                            }
+                            finish(keptElement);
+                            return;
+                        }
+                        if (keptElement) drop(action.index);
+                        const slot = {
+                            url: info.url,
+                            kind: 'file',
+                            strategy: 'element',
+                            action: 'metadata',
+                            hiddenVideo: acquireHiddenVideo(info.url, 'metadata'),
+                            blobUrl: null,
+                            promoted: false,
+                            warmed: false,
+                            failed: false,
+                            bytes: 0,
+                            reserved: 0,
+                            pending: null,
+                            token,
+                            controller: null,
+                        };
+                        if (!slot.hiddenVideo) {
+                            finish(null);
+                            return;
+                        }
+                        slots.set(action.index, slot);
+                        finish(slot);
+                        return;
+                    }
                     const kept = slots.get(action.index);
                     if (kept && kept.url !== info.url) {
                         clearSlotMedia(mediaAt(action.index), kept);
@@ -1117,6 +1249,12 @@
                     return;
                 }
                 if (action.action === 'full') {
+                    const existingHidden = slots.get(action.index);
+                    // Playback uses the card's own <video>. Drop a hidden
+                    // preloader so it cannot keep loading or play audio.
+                    if (existingHidden && (existingHidden.strategy === 'element' || existingHidden.hiddenVideo)) {
+                        drop(action.index);
+                    }
                     const media = mediaAt(action.index);
                     const existing = slots.get(action.index);
                     if (media) {
@@ -1332,6 +1470,11 @@
                 // playing, and a prefix still in flight would compete with it.
                 if (action.index === currentIndex) {
                     const existing = slots.get(action.index);
+                    if (existing && (existing.strategy === 'element' || existing.hiddenVideo)) {
+                        drop(action.index);
+                        finish(null);
+                        return;
+                    }
                     if (existing && existing.blobUrl) finish(existing);
                     else if (existing && existing.action === 'cap' && !ready(existing) && !existing.failed) drop(action.index);
                     return;
@@ -1348,6 +1491,44 @@
                 if (token !== generation || stamp !== stampOf(action.index)) return;
                 if (!info || !info.eligible || !info.url) {
                     finish(null);
+                    return;
+                }
+                if (usesHiddenVideoPreload(info)) {
+                    if (!feedLogic().hiddenVideoPreloadDistance(action.index, currentIndex)) {
+                        if (slots.get(action.index)) drop(action.index);
+                        finish(null);
+                        return;
+                    }
+                    const previous = slots.get(action.index);
+                    if (previous && previous.strategy === 'element' && previous.url === info.url && previous.hiddenVideo) {
+                        previous.action = 'cap';
+                        if (previous.hiddenVideo.preload !== 'auto') previous.hiddenVideo.preload = 'auto';
+                        finish(previous);
+                        return;
+                    }
+                    if (previous) drop(action.index);
+                    const slot = {
+                        url: info.url,
+                        kind: 'file',
+                        strategy: 'element',
+                        action: 'cap',
+                        hiddenVideo: acquireHiddenVideo(info.url, 'auto'),
+                        blobUrl: null,
+                        promoted: false,
+                        warmed: false,
+                        failed: false,
+                        bytes: 0,
+                        reserved: 0,
+                        pending: null,
+                        token,
+                        controller: null,
+                    };
+                    if (!slot.hiddenVideo) {
+                        finish(null);
+                        return;
+                    }
+                    slots.set(action.index, slot);
+                    finish(slot);
                     return;
                 }
                 const existing = slots.get(action.index);

@@ -289,6 +289,38 @@
         return offset === 2 ? 'metadata' : 'none';
     }
 
+    // 85po progressive MP4s cannot be preloaded with fetch() (the CDN
+    // answers without CORS). The next HIDDEN_VIDEO_PRELOAD_AHEAD cards
+    // are warmed with a hidden <video preload="auto"> instead, the same
+    // load path as playback. Other sources keep the capped fetch of
+    // PRELOAD_NEXT cards. This preload never goes through the media relay.
+    const HIDDEN_VIDEO_PRELOAD_AHEAD = 2;
+
+    function hiddenVideoPreloadDistance(cardIndex, currentIndex) {
+        const distance = cardIndex - currentIndex;
+        return distance >= 1 && distance <= HIDDEN_VIDEO_PRELOAD_AHEAD;
+    }
+
+    function usesHiddenVideoPreload(info) {
+        return Boolean(info && info.strategy === 'element');
+    }
+
+    // The describe() payload for an eligible 85po file: the CDN URL
+    // playback will use, never a relay path.
+    function hiddenVideoTarget(playback, { durationSec, startSec } = {}) {
+        if (!playback || !playback.url) return null;
+        return {
+            url: playback.url,
+            fetchUrl: playback.url,
+            kind: 'file',
+            relaySlot: false,
+            strategy: 'element',
+            durationSec: durationSec > 0 ? durationSec : 0,
+            startSec: startSec > 0 ? startSec : 0,
+            eligible: true,
+        };
+    }
+
     // ---- Ahead-card prebuffer (next 5 cards, ~10 s each) -------------------
     // The next PRELOAD_NEXT cards are fetched only far enough to start
     // instantly. For a progressive file the byte budget is "about N
@@ -1570,6 +1602,10 @@
         PRELOAD_AHEAD,
         keepWarm,
         preloadLevel,
+        HIDDEN_VIDEO_PRELOAD_AHEAD,
+        hiddenVideoPreloadDistance,
+        usesHiddenVideoPreload,
+        hiddenVideoTarget,
         PRELOAD_NEXT,
         PRELOAD_CONCURRENCY,
         PRELOAD_RELAY_CONCURRENCY,
