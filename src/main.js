@@ -225,19 +225,6 @@ function periodIcon(id) {
     return 'fa-clock';
 }
 
-function rankClass(rank) {
-    if (rank === 1) return 'rank-1';
-    if (rank === 2) return 'rank-2';
-    if (rank === 3) return 'rank-3';
-    return '';
-}
-
-function rankIcon(rank) {
-    if (rank === 1) return 'fa-crown';
-    if (rank <= 3) return 'fa-medal';
-    return 'fa-hashtag';
-}
-
 function setLoading(visible, message) {
     loadingText.textContent = message || '動画を読み込み中...';
     loadingScreen.classList.toggle('hidden', !visible);
@@ -274,11 +261,12 @@ function selectSource(source, remember) {
 }
 
 function renderSourceBar() {
-    // Legal / Contact stay in the header. They are links, not swipe targets,
-    // and replaceChildren would otherwise drop them on every source render.
-    const legalNav = sourceBar.querySelector('.site-footer');
+    // Legal / Contact sit in a tucked header menu (details). They are links,
+    // not swipe targets, and replaceChildren would otherwise drop them.
+    const legalMenu = sourceBar.querySelector('.legal-menu');
     sourceBar.replaceChildren();
-    if (legalNav) sourceBar.appendChild(legalNav);
+    const sites = document.createElement('div');
+    sites.className = 'source-bar-sites';
     visibleSources().forEach((source) => {
         const active = !bookmarkMode && source.id === currentSource.id;
         const button = document.createElement('button');
@@ -301,10 +289,12 @@ function renderSourceBar() {
             if (source.id === currentSource.id) return;
             switchToSource(source);
         });
-        sourceBar.appendChild(button);
+        sites.appendChild(button);
     });
+    sourceBar.appendChild(sites);
     // The いいね一覧 entry sits after the sites (pinned to the right edge by
-    // CSS), so the site order is unchanged.
+    // CSS), so the site order is unchanged. The legal menu sits with it as a
+    // quiet control on the far right.
     const bookmarkButton = document.createElement('button');
     bookmarkButton.type = 'button';
     bookmarkButton.className = 'source-btn bookmark-entry' + (bookmarkMode ? ' active' : '');
@@ -316,7 +306,18 @@ function renderSourceBar() {
         if (bookmarkMode) exitBookmarks();
         else openBookmarks();
     });
-    sourceBar.appendChild(bookmarkButton);
+    const tools = document.createElement('div');
+    tools.className = 'source-bar-tools';
+    tools.appendChild(bookmarkButton);
+    if (legalMenu) tools.appendChild(legalMenu);
+    sourceBar.appendChild(tools);
+}
+
+if (sourceBar) {
+    sourceBar.addEventListener('pointerdown', (event) => {
+        const menu = sourceBar.querySelector('.legal-menu');
+        if (menu && menu.open && !menu.contains(event.target)) menu.removeAttribute('open');
+    });
 }
 
 // The user picked a site (bar button, swipe or Shift+←/→): saved as
@@ -805,7 +806,6 @@ function createVideoCard(video, index) {
     const poster = posterFor(cardSource.id, video.thumbUrl);
     const chipColor = safeColor(cardSource.color);
     const liked = Logic.isBookmarked(bookmarks, cardSource.id, video.id);
-    const badgeIcon = video._bookmark ? 'fa-heart' : rankIcon(video.rank);
 
     card.innerHTML = `
     <div class="video-wrapper">
@@ -814,10 +814,6 @@ function createVideoCard(video, index) {
     <div class="card-spinner" aria-hidden="true"></div>
     <div class="gradient-top"></div>
     <div class="gradient-bottom"></div>
-    <div class="ranking-badge ${rankClass(video.rank)}">
-      <i class="fas ${badgeIcon} rank-icon"></i>
-      <span></span>
-    </div>
     <div class="play-pause-overlay" data-index="${index}">
       <div class="play-icon" id="playIcon-${index}"><i class="fas fa-play"></i></div>
     </div>
@@ -851,7 +847,6 @@ function createVideoCard(video, index) {
     </div>
     `;
 
-    card.querySelector('.ranking-badge span').textContent = video.rankLabel || `No.${video.rank}`;
     const sourceChip = card.querySelector('.info-source');
     sourceChip.querySelector('span').textContent = cardSource.name;
     sourceChip.style.color = chipColor;

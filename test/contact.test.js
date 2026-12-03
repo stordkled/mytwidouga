@@ -131,10 +131,12 @@ test('legal and contact pages cover the required policy and hide the inbox', () 
     assert.match(echoed, /&lt;\/textarea&gt;/);
     assert.equal(echoed.includes(DEFAULT_FORWARD_TO), false);
     const bar = index.slice(index.indexOf('id="sourceBar"'), index.indexOf('id="videoFeed"'));
+    assert.match(bar, /class="legal-menu"/);
     assert.match(bar, /href="\/legal"/);
     assert.match(bar, /href="\/contact"/);
-    assert.match(main, /querySelector\('\.site-footer'\)/);
-    assert.match(main, /sourceBar\.appendChild\(legalNav\)/);
+    assert.match(main, /querySelector\('\.legal-menu'\)/);
+    assert.match(main, /tools\.appendChild\(legalMenu\)/);
+    assert.match(main, /sourceBar\.appendChild\(tools\)/);
 });
 
 test('validation rejects a bad form and stores nothing', async () => {
