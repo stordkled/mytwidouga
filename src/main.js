@@ -1229,6 +1229,15 @@ async function describeDirectCard(index, signal) {
     if (videos[index] !== video || !playback) return null;
     const hls = isHls(playback);
     const needsProxy = playbackNeedsProxy(playback);
+    // 85po CDN files have no CORS for fetch(); warm the next 2 with a
+    // hidden <video> instead, never through the media relay.
+    if (Logic.directPrebufferEligible({ sourceId, playback, hls, needsProxy })) {
+        const durationSec = Logic.parseClock(video.duration);
+        return Logic.hiddenVideoTarget(playback, {
+            durationSec,
+            startSec: Logic.startPosition(Logic.startOffsetFor(playbackConfig, sourceId), durationSec),
+        });
+    }
     const modes = Logic.orderModes(
         modesFor(forced, hls, needsProxy),
         forced === 'auto' ? ladderMemory.get(sourceId, hls ? 'hls' : 'file') : null

@@ -1,25 +1,25 @@
 {
-  "cacheName": "twivideo-shorts-v38",
+  "cacheName": "twivideo-shorts-v39",
   "assets": {
     "/src/ads.js": {
       "version": "6",
       "sha256": "399164a3ea12da5f418a2836ff3819cec18d0bd8c948808f45af5a9e4e410ce5"
     },
     "/src/direct-prebuffer.js": {
-      "version": "14",
-      "sha256": "02c9840258dbf69aed5fb1779b5283b4e269f0e40f99fd00b49eea8ebd83db46"
+      "version": "15",
+      "sha256": "c9eb4082b66fee4378b505382b3942abd2aef655309481311ffa2023cffbb3ce"
     },
     "/src/embed-player.js": {
       "version": "1",
       "sha256": "3008aafca1e1deedb2ae11bb1289dd75e921ab1980947032c6fecead32b4901a"
     },
     "/src/feed-logic.js": {
-      "version": "25",
-      "sha256": "8d3be5b4708f5758f5074d9381a588af684e4b9ad9df85c100ec0e307b65e182"
+      "version": "26",
+      "sha256": "6afebb1f9b28123345e635fbe40b29de2f3e081bbaca14f116b6aed63d586edc"
     },
     "/src/main.js": {
-      "version": "39",
-      "sha256": "214ed03e9eb68d4f24ae6843dd4b1f6144b0d99bd25779403d7b6f82201a303c"
+      "version": "40",
+      "sha256": "9b835eea5e89d6742c40b9411a1c348bdffae166d2eaa94e7e2bee31b65d7efd"
     },
     "/src/style.css": {
       "version": "18",
