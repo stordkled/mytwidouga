@@ -1267,6 +1267,15 @@
         return `${whole}${tenth ? `.${tenth}` : ''}${unit}`;
     }
 
+    // Displayed figure: the user's own like (1 if this browser bookmarked
+    // the video, otherwise 0) plus the source count. A missing source
+    // count is 0. The stored source number and the bookmark toggle are
+    // unchanged.
+    function combinedLikeCount(video, liked) {
+        const source = sourceLikes(video);
+        return (liked ? 1 : 0) + (source == null ? 0 : source);
+    }
+
     // Every video keeps at least this share of the top weight, so the
     // bottom of a board still turns up now and then (about 1 in 20 against
     // the top video).
@@ -1541,6 +1550,7 @@
         popularityOf,
         sourceLikes,
         formatLikeCount,
+        combinedLikeCount,
         MIN_WEIGHT,
         feedWeights,
         weightedShuffle,

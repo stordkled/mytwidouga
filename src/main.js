@@ -380,10 +380,12 @@ function persistBookmarks() {
     updateBookmarkCount();
 }
 
-function setLikeButton(button, liked) {
+function setLikeButton(button, liked, video) {
     if (!button) return;
     button.classList.toggle('liked', liked);
     button.setAttribute('aria-pressed', liked ? 'true' : 'false');
+    const card = button.closest && button.closest('.video-card');
+    if (card && video) renderLikeCount(card, video, liked);
 }
 
 // Like or unlike the video on card `index`; `forceLike` (double tap) only adds.
@@ -394,13 +396,13 @@ function likeVideo(index, forceLike) {
     const sourceId = sourceOf(video);
     const liked = Logic.isBookmarked(bookmarks, sourceId, video.id);
     if (forceLike && liked) {
-        setLikeButton(card && card.querySelector('.like-btn'), true);
+        setLikeButton(card && card.querySelector('.like-btn'), true, video);
         return;
     }
     const result = Logic.toggleBookmark(bookmarks, video, sourceId, Date.now());
     bookmarks = result.list;
     persistBookmarks();
-    setLikeButton(card && card.querySelector('.like-btn'), Logic.isBookmarked(bookmarks, sourceId, video.id));
+    setLikeButton(card && card.querySelector('.like-btn'), Logic.isBookmarked(bookmarks, sourceId, video.id), video);
 }
 
 function stopMoreLoad() {
@@ -659,7 +661,7 @@ window.addEventListener('storage', (event) => {
     updateBookmarkCount();
     videoFeed.querySelectorAll('.video-card').forEach((card) => {
         const video = videos[Number(card.dataset.index)];
-        if (video) setLikeButton(card.querySelector('.like-btn'), Logic.isBookmarked(bookmarks, sourceOf(video), video.id));
+        if (video) setLikeButton(card.querySelector('.like-btn'), Logic.isBookmarked(bookmarks, sourceOf(video), video.id), video);
     });
 });
 
@@ -818,10 +820,9 @@ function createVideoCard(video, index) {
       <div class="play-icon" id="playIcon-${index}"><i class="fas fa-play"></i></div>
     </div>
     <div class="side-actions">
-      <button class="action-btn like-btn${liked ? ' liked' : ''}" type="button" aria-pressed="${liked ? 'true' : 'false'}">
+      <button class="action-btn like-btn${liked ? ' liked' : ''}" type="button" aria-pressed="${liked ? 'true' : 'false'}" aria-label="いいね">
         <div class="btn-icon"><i class="fas fa-heart"></i></div>
-        <span class="btn-label">いいね</span>
-        <span class="source-likes" hidden></span>
+        <span class="like-count"></span>
       </button>
       <button class="action-btn sound-btn ${isMuted ? 'muted' : ''}" type="button">
         <div class="btn-icon"><i class="fas ${isMuted ? 'fa-volume-xmark' : 'fa-volume-high'}"></i></div>
@@ -858,7 +859,7 @@ function createVideoCard(video, index) {
         : '';
     const meta = [video.duration, video.views, likedOn].filter(Boolean).join(' · ');
     card.querySelector('.info-meta').textContent = meta;
-    renderSourceLikes(card, video);
+    renderLikeCount(card, video, liked);
     const media = card.querySelector('video');
     media.addEventListener('error', () => {
         // The prefix blob of the card being watched (its ladder step
@@ -1711,14 +1712,17 @@ async function fetchPlayback(video, fresh, signal) {
     return data.playback;
 }
 
-function renderSourceLikes(card, video) {
-    const sourceLikesText = Logic.formatLikeCount(Logic.sourceLikes(video));
-    if (!sourceLikesText) return;
-    const sourceLikesEl = card.querySelector('.source-likes');
-    if (!sourceLikesEl) return;
-    sourceLikesEl.textContent = `元 ${sourceLikesText}`;
-    sourceLikesEl.title = `${sourceInfo(sourceOf(video)).name} でのいいね数`;
-    sourceLikesEl.hidden = false;
+function isLikeButtonPressed(card) {
+    const button = card && card.querySelector('.like-btn');
+    return Boolean(button && (button.getAttribute('aria-pressed') === 'true'
+        || (button.classList && button.classList.contains('liked'))));
+}
+
+function renderLikeCount(card, video, liked) {
+    const el = card.querySelector('.like-count');
+    if (!el) return;
+    const own = liked != null ? Boolean(liked) : isLikeButtonPressed(card);
+    el.textContent = Logic.formatLikeCount(Logic.combinedLikeCount(video, own));
 }
 
 // 85po and Pornhub publish the count on the watch page fetched at resolve.
@@ -1726,7 +1730,7 @@ function applyResolvedMetadata(card, video, playback) {
     const likes = Logic.sourceLikes(playback);
     if (likes != null) {
         video.stats = { ...video.stats, likes };
-        renderSourceLikes(card, video);
+        renderLikeCount(card, video);
     }
     if (!playback || !playback.title || playback.title === video.title) return;
     video.title = playback.title;

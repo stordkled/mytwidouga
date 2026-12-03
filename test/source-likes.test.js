@@ -1,5 +1,6 @@
-// 元サイトのいいね数: the source's like count (stats.likes) on each card,
-// separate from the user's own いいね (bookmarks). No server-side counting.
+// Like counts: source likes (stats.likes) stay as the source recorded them.
+// The card displays one combined number: own like (0 or 1) + source (or 0).
+// No server-side counting, and toggling a bookmark never changes the source.
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -173,7 +174,7 @@ test('85po and Pornhub ranking cards show watch-page likes through the normal re
     });
 
     const main = fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8').replace(/\r\n/g, '\n');
-    const functions = ['fetchPlayback', 'renderSourceLikes', 'applyResolvedMetadata']
+    const functions = ['fetchPlayback', 'isLikeButtonPressed', 'renderLikeCount', 'applyResolvedMetadata']
         .map((name) => new RegExp(`(?:async )?function ${name}\\([^)]*\\) \\{[\\s\\S]*?\\n\\}`).exec(main)[0]);
     const client = new Function('Logic', 'fetch', 'sourceOf', 'sourceInfo', `
         ${functions.join('\n')}
@@ -185,8 +186,8 @@ test('85po and Pornhub ranking cards show watch-page likes through the normal re
     assert.match(main, /applyResolvedMetadata\(card, video, playback\);\n    playTimings/);
 
     for (const [sourceId, count, displayed, watchPath] of [
-        ['85po', 100, '元 100', '/ja/v/424242.html'],
-        ['pornhub', 1234, '元 1,234', '/view_video.php'],
+        ['85po', 100, '100', '/ja/v/424242.html'],
+        ['pornhub', 1234, '1,234', '/view_video.php'],
     ]) {
         const source = sources.publicList().find((item) => item.id === sourceId);
         assert.ok(source);
@@ -196,7 +197,7 @@ test('85po and Pornhub ranking cards show watch-page likes through the normal re
         assert.equal(Logic.sourceLikes(item), null, 'rating percentage and views carry no like count');
         item.stats = { views: 3100 };
         const label = { hidden: true, textContent: '' };
-        const card = { querySelector: (selector) => selector === '.source-likes' ? label : null };
+        const card = { querySelector: (selector) => selector === '.like-count' ? label : null };
         const resolveCard = client(Logic, async (url) => {
             const { pathname, searchParams } = new URL(url, 'https://shorts.test');
             assert.equal(pathname, '/api/resolve');
@@ -206,7 +207,6 @@ test('85po and Pornhub ranking cards show watch-page likes through the normal re
         }, () => sourceId, () => source);
         await resolveCard(card, item);
         assert.deepEqual(item.stats, { views: 3100, likes: count });
-        assert.equal(label.hidden, false);
         assert.equal(label.textContent, displayed);
         assert.equal(Logic.bookmarkFromVideo(item, sourceId, 1000).likes, count);
         assert.equal(requests.filter((pathname) => pathname === watchPath).length, 1);
@@ -253,17 +253,42 @@ test('the user\'s own いいね toggles exactly as before and never changes the 
     assert.equal(liked.liked, true);
     assert.equal(liked.list.length, 1);
     assert.equal(Logic.sourceLikes(item), 120, 'no local +1');
+    assert.equal(Logic.combinedLikeCount(item, liked.liked), 121, 'display adds the own like');
     const unliked = Logic.toggleBookmark(liked.list, item, 'twihozon', 20);
     assert.equal(unliked.liked, false);
     assert.equal(unliked.list.length, 0);
     assert.equal(Logic.sourceLikes(item), 120);
+    assert.equal(Logic.combinedLikeCount(item, unliked.liked), 120);
 });
 
-test('the card shows the source count apart from the like button label, via textContent', () => {
+test('combined like count is own (0 or 1) plus source, and a missing source is 0', () => {
+    const counted = video('a', { stats: { likes: 3900 } });
+    assert.equal(Logic.combinedLikeCount(counted, false), 3900);
+    assert.equal(Logic.combinedLikeCount(counted, true), 3901);
+    assert.equal(Logic.formatLikeCount(Logic.combinedLikeCount(counted, true)), '3,901');
+
+    const zero = video('b', { stats: { likes: 0 } });
+    assert.equal(Logic.combinedLikeCount(zero, false), 0);
+    assert.equal(Logic.combinedLikeCount(zero, true), 1);
+
+    const missing = video('c');
+    assert.equal(Logic.combinedLikeCount(missing, false), 0);
+    assert.equal(Logic.combinedLikeCount(missing, true), 1);
+    assert.equal(Logic.combinedLikeCount(null, false), 0);
+    assert.equal(Logic.combinedLikeCount(null, true), 1);
+    assert.equal(Logic.sourceLikes(counted), 3900, 'source count itself is unchanged');
+});
+
+test('the card shows one combined like number, with no source label or breakdown', () => {
     const main = fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8');
-    assert.match(main, /<span class="btn-label">いいね<\/span>\s*<span class="source-likes" hidden><\/span>/);
-    assert.match(main, /Logic\.formatLikeCount\(Logic\.sourceLikes\(video\)\)/);
-    assert.match(main, /sourceLikesEl\.textContent = /);
+    assert.match(main, /<span class="like-count"><\/span>/);
+    assert.match(main, /aria-label="いいね"/);
+    assert.match(main, /Logic\.formatLikeCount\(Logic\.combinedLikeCount\(video, own\)\)/);
+    assert.match(main, /function renderLikeCount\(/);
+    assert.equal(main.includes('source-likes'), false);
+    assert.equal(main.includes('renderSourceLikes'), false);
+    assert.equal(main.includes('元 ${'), false);
     const css = fs.readFileSync(path.join(__dirname, '..', 'src', 'style.css'), 'utf8');
-    assert.match(css, /\.action-btn \.source-likes\s*\{/);
+    assert.match(css, /\.action-btn \.like-count\s*\{/);
+    assert.equal(css.includes('source-likes'), false);
 });
