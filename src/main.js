@@ -564,7 +564,25 @@ function syncAdsSource() {
         // A network change removes the old slides. Put the new ones back
         // into the feed that is already on screen.
         backfillInfeedAds();
+        refreshPopunderTriggers();
     } catch { /* keep the videos */ }
+}
+
+// ExoClick popunder (trigger_method 2) only listens for this class, and only
+// while that network is current and the shared 10-minute cap is open.
+function refreshPopunderTriggers() {
+    const on = Boolean(adsRuntime && adsRuntime.popunderTriggerEnabled && adsRuntime.popunderTriggerEnabled());
+    if (!videoFeed) return;
+    videoFeed.querySelectorAll('.play-pause-overlay, .video-wrapper').forEach((el) => {
+        el.classList.toggle('js-popunder-trigger', on);
+    });
+}
+
+function noteVideoTap() {
+    if (!adsRuntime || typeof adsRuntime.onVideoTap !== 'function') return;
+    try {
+        if (adsRuntime.onVideoTap()) setTimeout(refreshPopunderTriggers, 0);
+    } catch { /* a blocked ad must not stop playback */ }
 }
 
 let adsRuntime = null;
@@ -591,10 +609,12 @@ function bootAds() {
                 });
                 if (currentSource) adsRuntime.setSource(currentSource.id);
                 backfillInfeedAds();
+                refreshPopunderTriggers();
                 if (mobileQuery.addEventListener) {
                     mobileQuery.addEventListener('change', () => {
                         try {
                             if (adsRuntime) adsRuntime.sync();
+                            refreshPopunderTriggers();
                         } catch { /* resize must not break playback */ }
                     });
                 }
@@ -3071,6 +3091,7 @@ function bindEmbedShield(overlay) {
                 view: window,
             }));
         }
+        noteVideoTap();
     });
     overlay.addEventListener('wheel', (event) => {
         if (!overlay.closest('.embed-shield')) return;
@@ -3086,9 +3107,24 @@ function setupEventListeners(cards) {
     const indexOf = (node) => Number(node.closest('.video-card').dataset.index);
     all('.play-pause-overlay').forEach((overlay) => {
         bindEmbedShield(overlay);
+        overlay.addEventListener('pointerdown', (event) => {
+            if (event.isPrimary === false) return;
+            overlay._tapX = event.clientX;
+            overlay._tapY = event.clientY;
+            overlay._tapMoved = false;
+        });
+        overlay.addEventListener('pointermove', (event) => {
+            if (overlay._tapX == null) return;
+            if (Math.abs(event.clientX - overlay._tapX) > 12 || Math.abs(event.clientY - overlay._tapY) > 12) {
+                overlay._tapMoved = true;
+            }
+        });
         overlay.addEventListener('click', (event) => {
             const card = overlay.closest('.video-card');
+            const swiped = overlay._tapMoved === true;
+            overlay._tapMoved = false;
             if (card && card.classList.contains('embed-shield')) return;
+            if (!swiped) noteVideoTap();
             const now = Date.now();
             const index = Number(overlay.dataset.index);
             if (now - lastTapTime < 400) {
@@ -3162,6 +3198,7 @@ function setupEventListeners(cards) {
             if (url) window.open(url, '_blank', 'noopener,noreferrer');
         });
     });
+    refreshPopunderTriggers();
 }
 
 // Re-read the hidden flags from /api/sources. The server un-hides a source

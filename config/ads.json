@@ -5,7 +5,7 @@
   "excludePaths": ["/legal", "/contact"],
   "popunder": {
     "maxCount": 1,
-    "periodMinutes": 1440
+    "periodMinutes": 10
   },
   "player": {
     "preroll": {
@@ -84,16 +84,22 @@
         "popunder": {
           "format": "exoclick-popunder",
           "scriptSrc": "https://a.pemsrv.com/popunder1000.js",
-          "zoneId": "6117216",
+          "zoneId": "6120276",
+          "adsHost": "a.pemsrv.com",
+          "syndicationHost": "s.pemsrv.com",
           "popupFallback": false,
           "popupForce": false,
           "chromeEnabled": true,
           "newTab": false,
-          "frequencyPeriod": 1440,
+          "frequencyPeriod": 10,
           "frequencyCount": 1,
-          "triggerMethod": 3,
+          "triggerMethod": 2,
+          "triggerClass": "js-popunder-trigger",
           "triggerDelay": 0,
-          "cappingEnabled": true
+          "cappingEnabled": true,
+          "tcfEnabled": true,
+          "onlyInline": false,
+          "agegoCrossSiteEnabled": true
         }
       }
     },
@@ -137,6 +143,10 @@
           "zoneId": "1135925",
           "width": 300,
           "height": 250
+        },
+        "popunder": {
+          "format": "juicyads-popunder",
+          "scriptSrc": "https://js.juicyads.com/jp.php?c=4474z213p244u4r2p2f4x27484&u=https%3A%2F%2Fwww.juicyads.rocks"
         }
       }
     }

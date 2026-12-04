@@ -11,6 +11,7 @@
         'exoclick-banner': 'https://a.magsrv.com/ad-provider.js',
         juicyads: 'https://poweredby.jads.co/js/jads.js',
         'exoclick-popunder': 'https://a.pemsrv.com/popunder1000.js',
+        'juicyads-popunder': 'https://js.juicyads.com/jp.php?c=4474z213p244u4r2p2f4x27484&u=https%3A%2F%2Fwww.juicyads.rocks',
     };
     // jads.js paints window.adsbyjuicy inside Fe() once, at evaluation, and
     // does not hook Array.push. Give that pass a moment, then fill anything
@@ -262,6 +263,8 @@
     function filledSlot(slots, name) {
         const slot = slots && slots[name];
         if (!slot || slot.enabled === false) return null;
+        // JuicyAds popunder is site-level: there is no zone id.
+        if (slot.format === 'juicyads-popunder') return slot.scriptSrc ? slot : null;
         if (slot.zoneId == null || String(slot.zoneId).trim() === '') return null;
         return slot;
     }
@@ -472,25 +475,40 @@ function adFollowsVideo(index, every) {
         return /^[0-9]+$/.test(text) ? String(Number(text)) : '';
     }
 
+    // Official ExoClick Popunder (Web) adConfig. The vendor library stays
+    // popunder1000.js. trigger_method 2 is a click on trigger_class only
+    // (the dashboard default, 3, is any anchor click).
     function popunderSource(slot) {
-        const zone = String(slot.zoneId);
-        const lines = [
-            `var ad_idzone = ${JSON.stringify(zone)},`,
-            `ad_popup_fallback = ${slot.popupFallback === true},`,
-            `ad_popup_force = ${slot.popupForce === true},`,
-            `ad_chrome_enabled = ${slot.chromeEnabled !== false},`,
-            `ad_new_tab = ${slot.newTab === true},`,
-            `ad_frequency_period = ${positiveInt(slot.frequencyPeriod, 1440)},`,
-            `ad_frequency_count = ${positiveInt(slot.frequencyCount, 1)},`,
-            `ad_trigger_method = ${finiteNumber(slot.triggerMethod, 3)},`,
-            `ad_trigger_delay = ${finiteNumber(slot.triggerDelay, 0)},`,
-            `ad_capping_enabled = ${slot.cappingEnabled !== false};`,
-        ];
-        return lines.join('\n');
+        const zone = zoneNumber(slot.zoneId);
+        const adConfig = {
+            ads_host: slot.adsHost || 'a.pemsrv.com',
+            syndication_host: slot.syndicationHost || 's.pemsrv.com',
+            idzone: zone ? Number(zone) : 0,
+            popup_fallback: slot.popupFallback === true,
+            popup_force: slot.popupForce === true,
+            chrome_enabled: slot.chromeEnabled !== false,
+            new_tab: slot.newTab === true,
+            frequency_period: positiveInt(slot.frequencyPeriod, 10),
+            frequency_count: positiveInt(slot.frequencyCount, 1),
+            trigger_method: 2,
+            trigger_class: slot.triggerClass || 'js-popunder-trigger',
+            trigger_delay: finiteNumber(slot.triggerDelay, 0),
+            capping_enabled: slot.cappingEnabled !== false,
+            tcf_enabled: slot.tcfEnabled !== false,
+            only_inline: slot.onlyInline === true,
+            agego_cross_site_enabled: slot.agegoCrossSiteEnabled !== false,
+        };
+        return `var adConfig = ${JSON.stringify(adConfig)};`;
     }
 
     function renderSlot(slot) {
-        if (!slot || !slot.format || slot.zoneId == null) return '';
+        if (!slot || !slot.format) return '';
+        if (slot.format === 'juicyads-popunder') {
+            const juicySrc = escapeAttr(scriptSrc(slot));
+            if (!juicySrc) return '';
+            return `<script data-cfasync="false" type="text/javascript" src="${juicySrc}"></script>`;
+        }
+        if (slot.zoneId == null) return '';
         const src = escapeAttr(scriptSrc(slot));
         const zone = escapeAttr(slot.zoneId);
         if (slot.format === 'exoclick-banner') {
@@ -771,6 +789,17 @@ function adFollowsVideo(index, every) {
             return;
         }
         if (slot.format === 'exoclick-popunder') mountPopunder(doc, slot);
+        if (slot.format === 'juicyads-popunder') mountJuicyPopunder(doc, slot);
+    }
+
+    function mountJuicyPopunder(doc, slot) {
+        if (!doc || !slot || !doc.body || typeof doc.createElement !== 'function') return;
+        const src = scriptSrc(slot);
+        if (!src || hasScript(doc, src)) return;
+        guardDocumentWrite(doc);
+        const remote = externalScript(doc, src, { type: 'text/javascript', 'data-cfasync': 'false' });
+        if (remote.setAttribute) remote.setAttribute('data-ad-popunder', 'juicy');
+        doc.body.appendChild(remote);
     }
 
     function mountPopunder(doc, slot) {
@@ -1058,29 +1087,68 @@ function adFollowsVideo(index, every) {
             activateCard(doc, bar);
         }
 
-        function updatePopunder(plan) {
-            if (!doc) return;
-            const slot = plan && plan.enabled ? plan.slots.popunder : null;
-            if (!slot) {
-                removePopunder(doc);
-                return;
-            }
-            if (popunderArmed) return;
-            if (typeof doc.querySelector === 'function' && doc.querySelector('[data-ad-popunder]')) {
-                popunderArmed = true;
-                return;
-            }
-            const decision = popunderDecision({
+        function popunderSlot(plan) {
+            return plan && plan.enabled ? plan.slots.popunder : null;
+        }
+
+        function capAllows(slot) {
+            return popunderDecision({
                 slot,
                 times: readPopunderTimes(local, popKey),
                 now: now(),
                 periodMs: config.popunder && config.popunder.periodMs,
                 maxCount: config.popunder && config.popunder.maxCount,
-            });
-            if (!decision.show) return;
-            mountPopunder(doc, slot);
-            rememberPopunder(local, popKey, now(), config.popunder && config.popunder.periodMs);
-            popunderArmed = true;
+            }).show;
+        }
+
+        // ExoClick listens for a later click on the trigger class, so its
+        // script can load before the tap. The shared cap is recorded on the
+        // tap, not when the script is inserted. JuicyAds has no cap and
+        // fires from the script itself, so it stays out of the page until
+        // that tap.
+        function updatePopunder(plan) {
+            if (!doc) return;
+            const slot = popunderSlot(plan);
+            if (!slot || !capAllows(slot)) {
+                removePopunder(doc);
+                return;
+            }
+            if (slot.format === 'juicyads-popunder') {
+                removePopunder(doc);
+                return;
+            }
+            if (slot.format === 'exoclick-popunder') mountPopunder(doc, slot);
+        }
+
+        function onVideoTap() {
+            try {
+                const slot = popunderSlot(currentPlan());
+                if (!slot || !capAllows(slot)) {
+                    removePopunder(doc);
+                    return false;
+                }
+                if (slot.format === 'exoclick-popunder') mountPopunder(doc, slot);
+                else if (slot.format === 'juicyads-popunder') {
+                    removePopunder(doc);
+                    mountJuicyPopunder(doc, slot);
+                } else {
+                    return false;
+                }
+                rememberPopunder(local, popKey, now(), config.popunder && config.popunder.periodMs);
+                popunderArmed = true;
+                return true;
+            } catch {
+                return false;
+            }
+        }
+
+        function popunderTriggerEnabled() {
+            try {
+                const slot = popunderSlot(currentPlan());
+                return Boolean(slot && slot.format === 'exoclick-popunder' && capAllows(slot));
+            } catch {
+                return false;
+            }
         }
 
         function sync() {
@@ -1097,6 +1165,8 @@ function adFollowsVideo(index, every) {
                 sync();
             },
             sync,
+            onVideoTap,
+            popunderTriggerEnabled,
             networkId() {
                 const plan = currentPlan();
                 return plan.enabled ? plan.networkId : '';
