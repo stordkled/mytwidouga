@@ -1622,6 +1622,18 @@ function sourceOf(video) {
     return (video && video._sourceId) || currentSource.id;
 }
 
+// One event per newly active card. gtag is the inline snippet on the page;
+// a missing or blocked tag is a no-op and must not affect playback.
+function trackVideoView(video) {
+    try {
+        if (typeof gtag !== 'function' || !video) return;
+        const source = String(sourceOf(video) || '').slice(0, 40);
+        const videoId = video.id == null ? '' : String(video.id).slice(0, 80);
+        if (!source || !videoId) return;
+        gtag('event', 'video_view', { source, video_id: videoId });
+    } catch { /* analytics never blocks playback */ }
+}
+
 // Name and color for a source id; one the server no longer lists (a liked
 // video from a removed source) still gets a chip with its id.
 function sourceInfo(sourceId) {
@@ -2329,6 +2341,7 @@ async function playCard(index) {
     const token = ++playToken;
     const leftIndex = currentVideoIndex;
     currentVideoIndex = index;
+    trackVideoView(video);
     const playStartedAt = performance.now();
     const timingKind = firstPlayDone ? 'swipe' : 'startup';
     card._warmEmbed = false;
