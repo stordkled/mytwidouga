@@ -22,6 +22,41 @@ test('connection and eligibility', () => {
     assert.equal(Logic.directPrebufferEligible({ sourceId: '85po', playback: { kind: 'embed', url: 'https://example/e' }, hls: false, needsProxy: false }), false);
 });
 
+test('mp4PrefixDecodable: moov before mdat is playable; mdat-first is not', () => {
+    const u32 = (n) => Uint8Array.of((n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255);
+    const box = (type, payload = new Uint8Array(0)) => {
+        const out = new Uint8Array(8 + payload.byteLength);
+        out.set(u32(out.byteLength), 0);
+        for (let i = 0; i < 4; i += 1) out[4 + i] = type.charCodeAt(i);
+        out.set(payload, 8);
+        return out;
+    };
+    const join = (...parts) => {
+        const out = new Uint8Array(parts.reduce((sum, part) => sum + part.byteLength, 0));
+        let at = 0;
+        for (const part of parts) {
+            out.set(part, at);
+            at += part.byteLength;
+        }
+        return out;
+    };
+    const mdatHead = (size) => {
+        const out = new Uint8Array(8);
+        out.set(u32(size), 0);
+        out.set([0x6d, 0x64, 0x61, 0x74], 4);
+        return out;
+    };
+    const ftyp = box('ftyp', Uint8Array.of(0x69, 0x73, 0x6f, 0x6d, 0, 0, 2, 0));
+    const moov = box('moov', new Uint8Array(32));
+    const free = box('free');
+    assert.equal(Pre.mp4PrefixDecodable(join(ftyp, free, mdatHead(109226253))), false);
+    assert.equal(Pre.mp4PrefixDecodable(join(ftyp, moov, mdatHead(1_000_000))), true);
+    assert.equal(Pre.mp4PrefixDecodable(join(ftyp, box('mdat', new Uint8Array(16)), moov)), true);
+    assert.equal(Pre.mp4PrefixDecodable(new Uint8Array(64)), null);
+    assert.equal(Pre.mp4PrefixDecodable(new Uint8Array(0)), null);
+    assert.equal(Pre.mp4PrefixDecodable(null), null);
+});
+
 test('byte budget uses bitrate when known, otherwise the default', () => {
     assert.equal(Logic.byteBudgetForSeconds({ capSeconds: 0 }), 0);
     assert.equal(
