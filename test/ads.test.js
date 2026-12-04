@@ -239,6 +239,9 @@ describe('ads placement', () => {
         assert.equal(Ads.adFollowsVideo(5, 6), true);
         assert.equal(Ads.adFollowsVideo(4, 6), false);
         assert.equal(Ads.adFollowsVideo(11, 6), true);
+        assert.equal(Ads.loadConfig({ env: {} }).every, 3);
+        const tighter = Ads.interleave(12, 3);
+        assert.deepEqual(tighter.filter((item) => item.type === 'ad').map((item) => item.after), [2, 5, 8, 11]);
     });
 
     test('an ad slide suspends the current video and scrolling back resumes it', () => {
@@ -262,16 +265,22 @@ describe('ads placement', () => {
         assert.equal(po.slots.popunder.format, 'juicyads-popunder');
         assert.match(po.slots.popunder.scriptSrc, /js\.juicyads\.com\/jp\.php/);
         assert.doesNotMatch(Ads.renderSlot(po.slots.popunder), /magsrv|pemsrv|6117210/);
-        assert.equal(po.slots.desktop, null);
+        assert.equal(po.slots.desktop.zoneId, '1136712');
+        assert.equal(po.slots.desktop.width, 728);
+        assert.equal(po.slots.desktop.height, 90);
         assert.equal(po.slots.infeed.zoneId, '1135925');
         assert.equal(po.slots.mobile.zoneId, '1135926');
         assert.equal(Ads.chromeSlot(po, true).zoneId, '1135926');
-        assert.equal(Ads.chromeSlot(po, false), null);
-        const juicy = `${Ads.renderSlot(po.slots.infeed)}\n${Ads.renderSlot(po.slots.mobile)}`;
+        assert.equal(Ads.chromeSlot(po, false).zoneId, '1136712');
+        assert.equal(Ads.chromeSlot(po, false).width, 728);
+        assert.equal(Ads.chromeSlot(po, false).height, 90);
+        const juicy = `${Ads.renderSlot(po.slots.infeed)}\n${Ads.renderSlot(po.slots.desktop)}\n${Ads.renderSlot(po.slots.mobile)}`;
         assert.match(juicy, /type="text\/javascript" data-cfasync="false" async src="https:\/\/poweredby\.jads\.co\/js\/jads\.js"/);
         assert.match(juicy, /<ins id="1135925" data-width="300" data-height="250"><\/ins>/);
+        assert.match(juicy, /<ins id="1136712" data-width="728" data-height="90"><\/ins>/);
         assert.match(juicy, /<ins id="1135926" data-width="300" data-height="100"><\/ins>/);
         assert.match(juicy, /\(adsbyjuicy = window\.adsbyjuicy \|\| \[\]\)\.push\(\{'adzone':1135925\}\)/);
+        assert.match(juicy, /\(adsbyjuicy = window\.adsbyjuicy \|\| \[\]\)\.push\(\{'adzone':1136712\}\)/);
         assert.match(juicy, /\(adsbyjuicy = window\.adsbyjuicy \|\| \[\]\)\.push\(\{'adzone':1135926\}\)/);
         assert.doesNotMatch(juicy, /magsrv|pemsrv|6117210|6117212|6117214|6117216/);
 
@@ -310,7 +319,7 @@ describe('ads placement', () => {
         assert.match(exo, /"agego_cross_site_enabled":true/);
         assert.doesNotMatch(exo, /"trigger_method":3/);
         assert.match(exo, /<script async type="application\/javascript" src="https:\/\/a\.pemsrv\.com\/popunder1000\.js"><\/script>/);
-        assert.doesNotMatch(exo, /jads\.co|1135925|1135926/);
+        assert.doesNotMatch(exo, /jads\.co|1135925|1135926|1136712/);
 
         const forced = Ads.mergeConfig(fileConfig(), { ADS_SOURCE_85PO: 'exoclick' });
         assert.equal(Ads.planFor(forced, '85po').networkId, 'exoclick');
@@ -416,6 +425,18 @@ describe('ads placement', () => {
         assert.equal(fallback.visible(), true);
         fallback.dismiss();
         assert.equal(fallback.visible(), false);
+    });
+
+    test('85po desktop sticky is the 728x90 JuicyAds banner', () => {
+        const config = Ads.loadConfig({ env: {} });
+        const doc = fakeDocument();
+        const runtime = runtimeFor(config, doc, { mobile: false });
+        runtime.setSource('85po');
+        const sticky = doc.querySelector('.ad-sticky');
+        assert.ok(sticky);
+        assert.equal(sticky.getAttribute('data-ad-zone'), '1136712');
+        assert.equal(sticky.getAttribute('data-ad-slot'), 'desktop');
+        assert.doesNotMatch(scriptSrcs(doc).join(' '), /magsrv|pemsrv/);
     });
 
     test('runtime: 85po never mounts ExoClick, and a closed banner stays down', () => {
@@ -683,6 +704,7 @@ describe('ads placement', () => {
             /6117216/,
             /1135925/,
             /1135926/,
+            /1136712/,
             /\/src\/ads\.js/,
         ];
         for (const html of [pages.legalPage(), pages.contactPage()]) {
