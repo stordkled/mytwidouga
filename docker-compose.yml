@@ -23,6 +23,9 @@ services:
     security_opt:
       - no-new-privileges:true
     mem_limit: ${APP_MEMORY_LIMIT:-512m}
+    # JSON-lines contact submissions. Writable even though the root fs is read-only.
+    volumes:
+      - contact_data:/app/data
     logging: &logging
       driver: json-file
       options:
@@ -52,3 +55,4 @@ volumes:
   # Holds the HTTPS certificates. Keep it across updates.
   caddy_data:
   caddy_config:
+  contact_data:

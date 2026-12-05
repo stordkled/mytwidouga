@@ -354,50 +354,6 @@ body {
 }
 
 /* ============================================
-   Ranking Badge
-   ============================================ */
-.ranking-badge {
-    position: absolute;
-    top: calc(var(--source-bar-height) + var(--note-height) + 12px);
-    left: 16px;
-    z-index: 10;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 8px 16px;
-    border-radius: var(--radius-full);
-    background: var(--bg-glass-strong);
-    backdrop-filter: blur(20px);
-    -webkit-backdrop-filter: blur(20px);
-    border: 1px solid var(--glass-border);
-    font-weight: 700;
-    font-size: 14px;
-    letter-spacing: 0.02em;
-}
-
-.ranking-badge.rank-1 {
-    background: linear-gradient(135deg, rgba(255, 215, 0, 0.3), rgba(255, 140, 0, 0.2));
-    border-color: rgba(255, 215, 0, 0.3);
-    color: var(--gold);
-}
-
-.ranking-badge.rank-2 {
-    background: linear-gradient(135deg, rgba(192, 192, 192, 0.25), rgba(160, 160, 160, 0.15));
-    border-color: rgba(192, 192, 192, 0.3);
-    color: var(--silver);
-}
-
-.ranking-badge.rank-3 {
-    background: linear-gradient(135deg, rgba(205, 127, 50, 0.3), rgba(180, 100, 30, 0.15));
-    border-color: rgba(205, 127, 50, 0.3);
-    color: var(--bronze);
-}
-
-.ranking-badge .rank-icon {
-    font-size: 16px;
-}
-
-/* ============================================
    Side Action Buttons
    ============================================ */
 .side-actions {
@@ -447,6 +403,16 @@ body {
     font-size: 11px;
     color: var(--text-secondary);
     font-weight: 500;
+}
+
+/* A single combined like number under the heart (own + source). */
+.action-btn .like-count {
+    font-size: 11px;
+    line-height: 1.2;
+    color: var(--text-secondary);
+    font-weight: 500;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
 }
 
 /* Like button */
@@ -864,16 +830,115 @@ body {
     align-items: center;
     gap: 8px;
     padding: 0 12px;
-    overflow-x: auto;
+    overflow: visible;
     background: rgba(0, 0, 0, 0.78);
     backdrop-filter: blur(24px) saturate(160%);
     -webkit-backdrop-filter: blur(24px) saturate(160%);
     border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.source-bar-sites {
+    flex: 1 1 auto;
+    min-width: 0;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    align-self: stretch;
+    overflow-x: auto;
     scrollbar-width: none;
 }
 
-.source-bar::-webkit-scrollbar {
+.source-bar-sites::-webkit-scrollbar {
     display: none;
+}
+
+/* いいね一覧 and the tucked legal menu sit together, pinned to the right
+   of the header while the site chips scroll. */
+.source-bar-tools {
+    position: relative;
+    z-index: 2;
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    align-self: stretch;
+    padding-left: 8px;
+    background: #000;
+    box-shadow: -10px 0 12px rgba(0, 0, 0, 0.85);
+}
+
+.legal-menu {
+    position: relative;
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    align-self: stretch;
+}
+
+.legal-menu-toggle {
+    list-style: none;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 32px;
+    height: 32px;
+    margin: 0;
+    padding: 0;
+    border: none;
+    border-radius: var(--radius-full);
+    background: transparent;
+    color: rgba(255, 255, 255, 0.38);
+    font-size: 14px;
+    cursor: pointer;
+    -webkit-tap-highlight-color: transparent;
+}
+
+.legal-menu-toggle::-webkit-details-marker,
+.legal-menu-toggle::marker {
+    display: none;
+    content: '';
+}
+
+.legal-menu-toggle:hover,
+.legal-menu-toggle:focus-visible,
+.legal-menu[open] > .legal-menu-toggle {
+    color: rgba(255, 255, 255, 0.72);
+}
+
+.legal-menu .site-footer {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    z-index: 3;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    min-width: 132px;
+    padding: 8px 10px;
+    border-radius: 12px;
+    background: rgba(0, 0, 0, 0.92);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+.legal-menu:not([open]) .site-footer {
+    display: none;
+}
+
+.legal-menu .site-footer a {
+    color: rgba(255, 255, 255, 0.62);
+    font-size: 12px;
+    font-weight: 500;
+    letter-spacing: 0.02em;
+    text-decoration: none;
+    white-space: nowrap;
+    padding: 6px 4px;
+}
+
+.legal-menu .site-footer a:hover,
+.legal-menu .site-footer a:focus-visible {
+    color: rgba(255, 255, 255, 0.92);
+    text-decoration: underline;
 }
 
 .source-btn {
@@ -897,18 +962,14 @@ body {
     background: var(--accent-gradient);
 }
 
-/* いいね一覧 entry: after the sites, pinned to the right edge of the bar. */
+/* いいね一覧 entry: after the sites, inside the sticky right-hand tools. */
 .source-btn.bookmark-entry {
-    position: sticky;
-    right: 0;
-    margin-left: auto;
     display: inline-flex;
     align-items: center;
     gap: 6px;
     border-color: rgba(255, 45, 85, 0.6);
     background: rgba(0, 0, 0, 0.92);
     color: var(--text-primary);
-    box-shadow: -10px 0 12px rgba(0, 0, 0, 0.85);
 }
 
 .source-btn.bookmark-entry i {
@@ -1038,6 +1099,123 @@ body.has-note {
         opacity: 1;
         transform: translateY(0);
     }
+}
+
+/* In-feed ad. Same snap slide as a video so paging and flings still land
+   on a full screen. The creative itself stays small and centered. */
+.ad-card {
+    height: 100dvh;
+    width: 100%;
+    scroll-snap-align: start;
+    scroll-snap-stop: always;
+    position: relative;
+    overflow: hidden;
+    background: #000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding:
+        calc(var(--source-bar-height) + var(--note-height) + 16px)
+        16px
+        calc(var(--nav-height) + var(--safe-bottom) + 16px);
+}
+
+.ad-card-frame {
+    max-width: 100%;
+    max-height: 100%;
+}
+
+.ad-card-frame ins {
+    display: block;
+    margin: 0 auto;
+}
+
+/* Fixed banner above the period bar. Closing it removes the node; the
+   session flag is what keeps it from coming back. */
+.ad-sticky {
+    position: fixed;
+    z-index: 45;
+    left: 50%;
+    bottom: calc(var(--nav-height) + var(--safe-bottom) + 8px);
+    transform: translateX(-50%);
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    max-width: calc(100vw - 12px);
+}
+
+.ad-sticky-frame {
+    max-width: calc(100vw - 56px);
+    overflow: hidden;
+}
+
+.ad-sticky-frame ins {
+    display: block;
+}
+
+.ad-sticky-close {
+    flex: 0 0 auto;
+    width: 44px;
+    height: 44px;
+    border: 0;
+    border-radius: var(--radius-full);
+    background: rgba(0, 0, 0, 0.82);
+    color: #fff;
+    font-size: 22px;
+    line-height: 1;
+    cursor: pointer;
+}
+
+/* In-player pre-roll / post-roll. The skip control is always tappable so
+   the countdown cannot trap playback. Pause overlays let taps through
+   outside the creative, so play still works. */
+.ad-player {
+    position: absolute;
+    inset: 0;
+    z-index: 8;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(0, 0, 0, 0.72);
+}
+
+.ad-player-pause {
+    background: transparent;
+    pointer-events: none;
+}
+
+.ad-player-frame {
+    max-width: calc(100% - 32px);
+    pointer-events: auto;
+}
+
+.ad-player-skip {
+    position: absolute;
+    top: calc(var(--source-bar-height) + var(--note-height) + 12px);
+    right: 12px;
+    z-index: 2;
+    min-width: 44px;
+    min-height: 44px;
+    padding: 8px 14px;
+    border: 0;
+    border-radius: var(--radius-full);
+    background: rgba(0, 0, 0, 0.82);
+    color: #fff;
+    font: inherit;
+    font-size: 14px;
+    font-weight: 700;
+    cursor: pointer;
+    pointer-events: auto;
+}
+
+.ad-player-skip:focus-visible {
+    outline: 2px solid #fff;
+    outline-offset: 2px;
+}
+
+.ad-sticky-close:focus-visible {
+    outline: 2px solid #fff;
+    outline-offset: 2px;
 }
 
 /* Source bar rules are declared after the first desktop query, so center them here. */

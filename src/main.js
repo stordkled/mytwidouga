@@ -10,6 +10,9 @@ const sourceBar = document.getElementById('sourceBar');
 const periodNote = document.getElementById('periodNote');
 
 const STORAGE_SOURCE = 'shorts.source';
+// Set only when the user picks a site. A stored source without this flag
+// may be the old automatic default (Pornhub) and is not a choice.
+const STORAGE_SOURCE_EXPLICIT = 'shorts.source.explicit';
 const STORAGE_PERIOD = 'shorts.period.';
 const STORAGE_METRIC = 'shorts.metric.';
 const STORAGE_BOOKMARKS = 'shorts.bookmarks';
@@ -23,6 +26,21 @@ const directSession = typeof DirectPrebuffer === 'undefined' ? null : DirectPreb
     fetch: (url, init) => fetch(url, init),
     createObjectURL: (blob) => URL.createObjectURL(blob),
     revokeObjectURL: (url) => URL.revokeObjectURL(url),
+    // After the 3 s handoff to the full URL: resume only the card that is
+    // really on screen. Behind an in-feed ad it stays paused, and is
+    // marked so scrolling back from the ad resumes it.
+    canResume: (index) => {
+        if (index !== currentVideoIndex || activePlay !== index) return false;
+        if (preloadsHeldForAd) {
+            pausedForAd = true;
+            return false;
+        }
+        return true;
+    },
+    // The full URL failed before its metadata: back to the ladder.
+    onHandoffError: (index, media, state) => {
+        recoverFromHandoff(index, state).catch(() => {});
+    },
 });
 const sourceToast = document.getElementById('sourceToast');
 
@@ -64,6 +82,11 @@ let rankingPage = 0;
 let rankingHasMore = false;
 let moreController = null;
 let feedGeneration = 0;
+// 85po only: after the upstream catalog ends, keep appending a reshuffle of
+// the videos already shown. `loopQueue` is the rest of the current pass.
+let rankingExhausted = false;
+let loopQueue = [];
+let loopPass = 0;
 
 // Liked videos (newest first), kept in memory and mirrored to localStorage.
 let bookmarks = Logic.loadBookmarks(bookmarkStorage(), STORAGE_BOOKMARKS);
@@ -87,7 +110,7 @@ let lastTapTime = 0;
 let loadController = null;
 let playToken = 0;
 let activePlay = -1;
-let playbackConfig = { mode: 'auto', fullProxyEnabled: true, maxProxyStreams: 3, sources: {} };
+let playbackConfig = { mode: 'auto', fullProxyEnabled: true, maxProxyStreams: 3, maxProxyStreamsPerClient: 2, sources: {} };
 // The ladder step that last worked, per source and media kind (with expiry).
 const ladderMemory = Logic.createLadderMemory(bookmarkStorage(), STORAGE_LADDER);
 const thumbStrategy = new Map();
@@ -157,13 +180,20 @@ function ensureThumbMode(sourceId, sample) {
 
 const PLAYBACK_LADDER = ['direct', 'playlist-proxy', 'proxy', 'embed'];
 
+// The relay may live on its own host (server MEDIA_ORIGIN, sent in
+// /api/sources playback.mediaOrigin) so video bytes skip the page's CDN.
+// Empty until the config arrives, which keeps the relay on this origin.
+// Ahead-card preloads build their URLs with the same Logic.relayUrl.
+function relayOrigin() {
+    return Logic.relayOriginFrom(playbackConfig);
+}
+
 function mediaProxy(sourceId, url) {
-    if (!url) return '';
-    return `/proxy/media?source=${encodeURIComponent(sourceId)}&url=${encodeURIComponent(url)}`;
+    return Logic.relayUrl(relayOrigin(), 'media', sourceId, url);
 }
 
 function playlistProxy(sourceId, url) {
-    return `/proxy/playlist?source=${encodeURIComponent(sourceId)}&url=${encodeURIComponent(url)}`;
+    return Logic.relayUrl(relayOrigin(), 'playlist', sourceId, url);
 }
 
 function playbackNeedsProxy(playback) {
@@ -195,19 +225,6 @@ function periodIcon(id) {
     return 'fa-clock';
 }
 
-function rankClass(rank) {
-    if (rank === 1) return 'rank-1';
-    if (rank === 2) return 'rank-2';
-    if (rank === 3) return 'rank-3';
-    return '';
-}
-
-function rankIcon(rank) {
-    if (rank === 1) return 'fa-crown';
-    if (rank <= 3) return 'fa-medal';
-    return 'fa-hashtag';
-}
-
 function setLoading(visible, message) {
     loadingText.textContent = message || '動画を読み込み中...';
     loadingScreen.classList.toggle('hidden', !visible);
@@ -236,11 +253,20 @@ function selectSource(source, remember) {
         ? saved
         : source.periods[0].id;
     currentMetric = Logic.pickMetric(source, localStorage.getItem(STORAGE_METRIC + source.id));
-    if (remember) localStorage.setItem(STORAGE_SOURCE, source.id);
+    if (remember) {
+        localStorage.setItem(STORAGE_SOURCE, source.id);
+        localStorage.setItem(STORAGE_SOURCE_EXPLICIT, '1');
+    }
+    syncAdsSource();
 }
 
 function renderSourceBar() {
+    // Legal / Contact sit in a tucked header menu (details). They are links,
+    // not swipe targets, and replaceChildren would otherwise drop them.
+    const legalMenu = sourceBar.querySelector('.legal-menu');
     sourceBar.replaceChildren();
+    const sites = document.createElement('div');
+    sites.className = 'source-bar-sites';
     visibleSources().forEach((source) => {
         const active = !bookmarkMode && source.id === currentSource.id;
         const button = document.createElement('button');
@@ -263,10 +289,12 @@ function renderSourceBar() {
             if (source.id === currentSource.id) return;
             switchToSource(source);
         });
-        sourceBar.appendChild(button);
+        sites.appendChild(button);
     });
+    sourceBar.appendChild(sites);
     // The いいね一覧 entry sits after the sites (pinned to the right edge by
-    // CSS), so the site order is unchanged.
+    // CSS), so the site order is unchanged. The legal menu sits with it as a
+    // quiet control on the far right.
     const bookmarkButton = document.createElement('button');
     bookmarkButton.type = 'button';
     bookmarkButton.className = 'source-btn bookmark-entry' + (bookmarkMode ? ' active' : '');
@@ -278,7 +306,18 @@ function renderSourceBar() {
         if (bookmarkMode) exitBookmarks();
         else openBookmarks();
     });
-    sourceBar.appendChild(bookmarkButton);
+    const tools = document.createElement('div');
+    tools.className = 'source-bar-tools';
+    tools.appendChild(bookmarkButton);
+    if (legalMenu) tools.appendChild(legalMenu);
+    sourceBar.appendChild(tools);
+}
+
+if (sourceBar) {
+    sourceBar.addEventListener('pointerdown', (event) => {
+        const menu = sourceBar.querySelector('.legal-menu');
+        if (menu && menu.open && !menu.contains(event.target)) menu.removeAttribute('open');
+    });
 }
 
 // The user picked a site (bar button, swipe or Shift+←/→): saved as
@@ -341,10 +380,12 @@ function persistBookmarks() {
     updateBookmarkCount();
 }
 
-function setLikeButton(button, liked) {
+function setLikeButton(button, liked, video) {
     if (!button) return;
     button.classList.toggle('liked', liked);
     button.setAttribute('aria-pressed', liked ? 'true' : 'false');
+    const card = button.closest && button.closest('.video-card');
+    if (card && video) renderLikeCount(card, video, liked);
 }
 
 // Like or unlike the video on card `index`; `forceLike` (double tap) only adds.
@@ -355,19 +396,43 @@ function likeVideo(index, forceLike) {
     const sourceId = sourceOf(video);
     const liked = Logic.isBookmarked(bookmarks, sourceId, video.id);
     if (forceLike && liked) {
-        setLikeButton(card && card.querySelector('.like-btn'), true);
+        setLikeButton(card && card.querySelector('.like-btn'), true, video);
         return;
     }
     const result = Logic.toggleBookmark(bookmarks, video, sourceId, Date.now());
     bookmarks = result.list;
     persistBookmarks();
-    setLikeButton(card && card.querySelector('.like-btn'), Logic.isBookmarked(bookmarks, sourceId, video.id));
+    setLikeButton(card && card.querySelector('.like-btn'), Logic.isBookmarked(bookmarks, sourceId, video.id), video);
 }
 
 function stopMoreLoad() {
     feedGeneration += 1;
     if (moreController) moreController.abort();
     moreController = null;
+    rankingExhausted = false;
+    loopQueue = [];
+    loopPass = 0;
+}
+
+// One chunk of the reshuffled 85po catalog. The queue is rebuilt in the
+// current feed order each time a pass runs out, so the scroll never ends.
+function appendLoopChunk() {
+    if (loopQueue.length === 0) {
+        const collected = Logic.uniqueVideos(rankingVideos);
+        if (collected.length === 0) {
+            rankingHasMore = false;
+            rankingExhausted = false;
+            return;
+        }
+        loopPass += 1;
+        loopQueue = Logic.reshuffleLoop(collected, feedOrder, { pass: loopPass });
+    }
+    const chunk = loopQueue.splice(0, Logic.LOOP_CHUNK);
+    const start = videos.length;
+    videos = Logic.appendFeed(videos, chunk, 'ranking');
+    appendCards();
+    primeDirectPrebuffer(currentVideoIndex);
+    rankingHasMore = videos.length > start || loopQueue.length > 0;
 }
 
 function stopRankingLoad() {
@@ -389,6 +454,10 @@ function maybeLoadMore(index) {
 // are skipped (Logic.appendFeed). Cards on screen are left as they are.
 async function loadMoreVideos() {
     if (!currentSource || bookmarkMode) return;
+    if (rankingExhausted) {
+        appendLoopChunk();
+        return;
+    }
     const generation = feedGeneration;
     const source = currentSource;
     const page = rankingPage + 1;
@@ -405,6 +474,13 @@ async function loadMoreVideos() {
         }
         const pageVideos = (data.videos || []).map((video) => ({ ...video, _sourceId: source.id }));
         rankingPage = page;
+        if (data.loop) {
+            if (pageVideos.length) rankingVideos = Logic.uniqueVideos(rankingVideos.concat(pageVideos));
+            rankingExhausted = true;
+            rankingHasMore = true;
+            appendLoopChunk();
+            return;
+        }
         rankingHasMore = Boolean(data.hasMore) && pageVideos.length > 0;
         rankingVideos = Logic.uniqueVideos(rankingVideos.concat(pageVideos));
         const start = videos.length;
@@ -425,6 +501,7 @@ async function loadMoreVideos() {
 
 // Add a card for every video that has none yet, without touching the ones
 // already shown. Cards are in feed order, so the count is the next index.
+// Ad slides are not .video-card, so they never shift that index or paging.
 function appendCards() {
     const added = [];
     const start = videoFeed.querySelectorAll('.video-card').length;
@@ -433,10 +510,131 @@ function appendCards() {
         const card = createVideoCard(videos[index], index);
         videoFeed.appendChild(card);
         added.push(card);
+        mountInfeedAfter(index);
     }
     if (added.length === 0) return;
     if (feedObserver) added.forEach((card) => feedObserver.observe(card));
     setupEventListeners(added);
+    // New elements for cards in the ahead window: hand them their prefixes.
+    if (preloadStartedIndex === currentVideoIndex) primeDirectPrebuffer(currentVideoIndex);
+}
+
+function clearInfeedAds() {
+    try {
+        videoFeed.querySelectorAll('.ad-card').forEach((card) => card.remove());
+    } catch { /* the videos stay */ }
+}
+
+// One ad after every Nth video (config `every`, default 6). Mounting runs
+// only after the shell is in the feed, and a thrown ad never stops paging.
+function watchFeedCard(card) {
+    if (feedObserver && card) feedObserver.observe(card);
+}
+
+function mountInfeedAfter(index) {
+    const api = window.Ads;
+    if (!api || !adsRuntime) return;
+    try {
+        if (!api.adFollowsVideo(index, adsRuntime.every())) return;
+        watchFeedCard(adsRuntime.mountInfeed(videoFeed));
+    } catch { /* a broken ad cannot stop paging or playback */ }
+}
+
+function backfillInfeedAds() {
+    const api = window.Ads;
+    if (!api || !adsRuntime) return;
+    try {
+        const every = adsRuntime.every();
+        videoFeed.querySelectorAll('.video-card').forEach((card) => {
+            const index = Number(card.dataset.index);
+            if (!api.adFollowsVideo(index, every)) return;
+            const next = card.nextElementSibling;
+            if (next && next.classList.contains('ad-card')) return;
+            watchFeedCard(adsRuntime.mountInfeed(videoFeed, card));
+        });
+    } catch { /* the feed already on screen stays up */ }
+}
+
+function syncAdsSource() {
+    if (!adsRuntime || !currentSource) return;
+    try {
+        const before = adsRuntime.networkId();
+        adsRuntime.setSource(currentSource.id);
+        if (before !== adsRuntime.networkId()) clearInfeedAds();
+        // A network change removes the old slides. Put the new ones back
+        // into the feed that is already on screen.
+        backfillInfeedAds();
+        refreshPopunderTriggers();
+    } catch { /* keep the videos */ }
+}
+
+// ExoClick popunder (trigger_method 2) only listens for this class, and only
+// while that network is current and the shared 10-minute cap is open.
+function refreshPopunderTriggers() {
+    const on = Boolean(adsRuntime && adsRuntime.popunderTriggerEnabled && adsRuntime.popunderTriggerEnabled());
+    if (!videoFeed) return;
+    videoFeed.querySelectorAll('.play-pause-overlay, .video-wrapper').forEach((el) => {
+        el.classList.toggle('js-popunder-trigger', on);
+    });
+}
+
+function readOpenVideo() {
+    const node = document.getElementById('shorts-open');
+    if (!node) return null;
+    try {
+        const data = JSON.parse(node.textContent || '');
+        if (!data || !data.source || data.id == null || !data.video || data.video.id == null) return null;
+        return data;
+    } catch {
+        return null;
+    }
+}
+
+let openVideo = readOpenVideo();
+
+function noteVideoTap() {
+    if (!adsRuntime || typeof adsRuntime.onVideoTap !== 'function') return;
+    try {
+        if (adsRuntime.onVideoTap()) setTimeout(refreshPopunderTriggers, 0);
+    } catch { /* a blocked ad must not stop playback */ }
+}
+
+let adsRuntime = null;
+
+function bootAds() {
+    const api = window.Ads;
+    if (!api || typeof fetch !== 'function') return;
+    fetch('/api/ads')
+        .then((response) => (response && response.ok ? response.json() : null))
+        .then((payload) => {
+            if (!payload || !payload.config || payload.config.enabled !== true) return;
+            try {
+                const mobileQuery = window.matchMedia
+                    ? window.matchMedia('(max-width: 767px)')
+                    : { matches: false };
+                adsRuntime = api.createRuntime({
+                    config: payload.config,
+                    document,
+                    localStorage,
+                    sessionStorage,
+                    pathname: () => location.pathname,
+                    now: () => Date.now(),
+                    mobileQuery,
+                });
+                if (currentSource) adsRuntime.setSource(currentSource.id);
+                backfillInfeedAds();
+                refreshPopunderTriggers();
+                if (mobileQuery.addEventListener) {
+                    mobileQuery.addEventListener('change', () => {
+                        try {
+                            if (adsRuntime) adsRuntime.sync();
+                            refreshPopunderTriggers();
+                        } catch { /* resize must not break playback */ }
+                    });
+                }
+            } catch { /* ads are optional */ }
+        })
+        .catch(() => {});
 }
 
 // `order` ('list' / 'random') switches the いいね一覧 mode and is saved;
@@ -497,7 +695,7 @@ window.addEventListener('storage', (event) => {
     updateBookmarkCount();
     videoFeed.querySelectorAll('.video-card').forEach((card) => {
         const video = videos[Number(card.dataset.index)];
-        if (video) setLikeButton(card.querySelector('.like-btn'), Logic.isBookmarked(bookmarks, sourceOf(video), video.id));
+        if (video) setLikeButton(card.querySelector('.like-btn'), Logic.isBookmarked(bookmarks, sourceOf(video), video.id), video);
     });
 });
 
@@ -607,6 +805,8 @@ function orderButton() {
 // load is running, that load applies the new order when it renders.
 function applyFeedOrder() {
     if (bookmarkMode || isLoading || rankingVideos.length === 0) return;
+    loopQueue = [];
+    loopPass = 0;
     const fresh = rankingVideos.slice();
     videos = Logic.orderFeed(fresh, feedOrder);
     renderVideos(videos);
@@ -642,7 +842,6 @@ function createVideoCard(video, index) {
     const poster = posterFor(cardSource.id, video.thumbUrl);
     const chipColor = safeColor(cardSource.color);
     const liked = Logic.isBookmarked(bookmarks, cardSource.id, video.id);
-    const badgeIcon = video._bookmark ? 'fa-heart' : rankIcon(video.rank);
 
     card.innerHTML = `
     <div class="video-wrapper">
@@ -651,17 +850,13 @@ function createVideoCard(video, index) {
     <div class="card-spinner" aria-hidden="true"></div>
     <div class="gradient-top"></div>
     <div class="gradient-bottom"></div>
-    <div class="ranking-badge ${rankClass(video.rank)}">
-      <i class="fas ${badgeIcon} rank-icon"></i>
-      <span></span>
-    </div>
     <div class="play-pause-overlay" data-index="${index}">
       <div class="play-icon" id="playIcon-${index}"><i class="fas fa-play"></i></div>
     </div>
     <div class="side-actions">
-      <button class="action-btn like-btn${liked ? ' liked' : ''}" type="button" aria-pressed="${liked ? 'true' : 'false'}">
+      <button class="action-btn like-btn${liked ? ' liked' : ''}" type="button" aria-pressed="${liked ? 'true' : 'false'}" aria-label="いいね">
         <div class="btn-icon"><i class="fas fa-heart"></i></div>
-        <span class="btn-label">いいね</span>
+        <span class="like-count"></span>
       </button>
       <button class="action-btn sound-btn ${isMuted ? 'muted' : ''}" type="button">
         <div class="btn-icon"><i class="fas ${isMuted ? 'fa-volume-xmark' : 'fa-volume-high'}"></i></div>
@@ -687,7 +882,6 @@ function createVideoCard(video, index) {
     </div>
     `;
 
-    card.querySelector('.ranking-badge span').textContent = video.rankLabel || `No.${video.rank}`;
     const sourceChip = card.querySelector('.info-source');
     sourceChip.querySelector('span').textContent = cardSource.name;
     sourceChip.style.color = chipColor;
@@ -699,11 +893,21 @@ function createVideoCard(video, index) {
         : '';
     const meta = [video.duration, video.views, likedOn].filter(Boolean).join(' · ');
     card.querySelector('.info-meta').textContent = meta;
+    renderLikeCount(card, video, liked);
     const media = card.querySelector('video');
     media.addEventListener('error', () => {
+        // The prefix blob of the card being watched (its ladder step
+        // already succeeded) stopped decoding: carry on from the same spot
+        // on the full URL instead of leaving the card blank. While the
+        // ladder is still mounting, tryMode's own blob fallback handles it.
+        if (prefixFailedOnScreen(card, media)) {
+            continueFromPrefix(card, media);
+            return;
+        }
         // A failed background preload is not this card's failure: drop it
         // and keep the poster. The ladder runs normally when the card plays.
-        if (card._warmUrl || (card._prebuffer && card._prebuffer.blobUrl)) {
+        // The card on screen is never "background": its source stays.
+        if (!cardOnScreen(card) && (card._warmUrl || (card._prebuffer && card._prebuffer.blobUrl))) {
             card._warmUrl = null;
             releasePrebuffer(card);
             releaseMedia(media);
@@ -727,22 +931,44 @@ function createVideoCard(video, index) {
     });
     media.addEventListener('loadedmetadata', applyStartOffset);
     media.addEventListener('durationchange', applyStartOffset);
+    let ending = false;
     media.addEventListener('ended', () => {
-        if (media.dataset.rewinding === '1') return;
+        if (ending || media.dataset.rewinding === '1') return;
         if (!Number.isFinite(media.duration) || media.duration < 1) return;
         if (media.currentTime + 0.75 < media.duration) return;
-        media.dataset.rewinding = '1';
-        const resume = () => {
-            media.dataset.rewinding = '';
-            const playPromise = media.play();
-            if (playPromise) playPromise.catch(() => {});
+        ending = true;
+        const rewind = () => {
+            if (media.dataset.rewinding === '1') return;
+            media.dataset.rewinding = '1';
+            const resume = () => {
+                media.dataset.rewinding = '';
+                ending = false;
+                const playPromise = media.play();
+                if (playPromise) playPromise.catch(() => {});
+            };
+            media.addEventListener('seeked', resume, { once: true });
+            try {
+                media.currentTime = startAt();
+            } catch {
+                media.dataset.rewinding = '';
+                ending = false;
+            }
         };
-        media.addEventListener('seeked', resume, { once: true });
-        try {
-            media.currentTime = startAt();
-        } catch {
-            media.dataset.rewinding = '';
+        if (adsRuntime && typeof adsRuntime.playPostroll === 'function') {
+            adsRuntime.playPostroll(card, cardSource.id).then((reason) => {
+                if (window.Ads && window.Ads.continueAfterPlayerAd && !window.Ads.continueAfterPlayerAd(reason)) {
+                    ending = false;
+                    media.dataset.rewinding = '';
+                    return;
+                }
+                rewind();
+            }).catch(() => {
+                ending = false;
+                media.dataset.rewinding = '';
+            });
+            return;
         }
+        rewind();
     });
     bindSeekbar(card);
 
@@ -759,7 +985,10 @@ function createVideoCard(video, index) {
 function renderVideos(list) {
     stopAll();
     videoFeed.replaceChildren();
-    list.slice(0, Logic.INITIAL_CARDS).forEach((video, index) => videoFeed.appendChild(createVideoCard(video, index)));
+    list.slice(0, Logic.INITIAL_CARDS).forEach((video, index) => {
+        videoFeed.appendChild(createVideoCard(video, index));
+        mountInfeedAfter(index);
+    });
     setupObserver();
     setupEventListeners();
     if (list.length > Logic.INITIAL_CARDS) scheduleCardFlush(CARD_FLUSH_MS);
@@ -790,8 +1019,19 @@ function cardAt(index) {
     return videoFeed.querySelectorAll('.video-card')[index] || null;
 }
 
+// 85po plays its CDN MP4 directly; its playing card is also held at the
+// cap until the dwell (watchDirectCap).
 function directFeedActive() {
     return Boolean(directSession) && !bookmarkMode && currentSource && currentSource.id === '85po';
+}
+
+// Ahead-card prebuffer (next Logic.PRELOAD_NEXT cards, ~10 s each) for every
+// swipe feed: rankings and the いいね一覧 (list and random play) alike. Each
+// card is described by its own source (sourceOf), so mixed-source likes
+// get the same capped, cancellable preloads and never a full-file
+// preload=auto. preloadCard is only the fallback when the session is absent.
+function prebufferFeedActive() {
+    return Boolean(directSession) && (bookmarkMode || Boolean(currentSource));
 }
 
 function browserConnection() {
@@ -806,34 +1046,299 @@ function releasePrebuffer(card) {
     card._prebuffer = null;
 }
 
-async function describeDirectCard(index) {
+// The card the viewer is watching (its playCard attempt is the live one).
+function cardOnScreen(card) {
+    const index = Number(card && card.dataset && card.dataset.index);
+    return Number.isInteger(index) && index === currentVideoIndex && activePlay === index;
+}
+
+// The watched card is playing its prefix blob and its ladder step has
+// already succeeded (no longer loading).
+function prefixFailedOnScreen(card, media) {
+    if (!cardOnScreen(card) || card.classList.contains('is-loading')) return false;
+    const slot = card._prebuffer;
+    return Boolean(slot && slot.blobUrl && slot.url && media.getAttribute('src') === slot.blobUrl);
+}
+
+// Swap a failed prefix blob for the full URL it was cut from (CDN file or
+// media-origin relay URL), at the same position, and keep playing.
+function continueFromPrefix(card, media) {
+    const fullUrl = card._prebuffer.url;
+    const resumeAt = Number(media.currentTime) || 0;
+    // A decode error does not pause the element, so this is the viewer's
+    // own pause. Read before the new src (loading sets paused).
+    const viewerPaused = Boolean(media.paused);
+    releasePrebuffer(card);
+    if (media.dataset) {
+        media.dataset.prebufferBlob = '';
+        media.dataset.prebufferFull = '1';
+    }
+    const index = Number(card.dataset && card.dataset.index);
+    // Ahead fetches stop before the full URL is asked for and restart once
+    // it has a frame (or failed): on a shared connection it would otherwise
+    // queue behind them.
+    const session = directSession;
+    let hold = session && typeof session.holdForeground === 'function' && Number.isInteger(index)
+        ? session.holdForeground(index)
+        : null;
+    const releaseHold = () => {
+        if (hold && session) session.releaseForeground(hold);
+        hold = null;
+    };
+    media.preload = 'auto';
+    media.src = fullUrl;
+    // The full URL can fail too (an expired CDN URL, a relay error), before
+    // or after its metadata. The card must not sit on a dead source: it goes
+    // back through its playback ladder from the same spot.
+    // Only this play attempt: after a swipe away and back the card's new
+    // ladder owns its errors.
+    const token = playToken;
+    const off = (type, fn) => {
+        if (typeof media.removeEventListener === 'function') media.removeEventListener(type, fn);
+    };
+    let metadataSeen = false;
+    let settled = false;
+    // No metadata and no error may ever come (a stalled relay): a 'stalled'
+    // before metadata, or none within 6 s, counts as a failure too.
+    const METADATA_TIMEOUT_MS = 6000;
+    let watchdog = null;
+    const disarm = () => {
+        if (watchdog != null) clearTimeout(watchdog);
+        watchdog = null;
+        off('stalled', stalled);
+        off('loadeddata', frameArrived);
+        off('canplay', frameArrived);
+        off('seeked', frameArrived);
+        off('playing', frameArrived);
+    };
+    // Metadata alone is not playback: the full URL must also deliver a frame
+    // at the resume position (no seek pending) within another 6 s, or the
+    // card goes back to its ladder instead of sitting at readyState 1.
+    const frameReady = () => (Number(media.readyState) || 0) >= 2 && !media.seeking;
+    function frameArrived() {
+        if (settled || !frameReady()) return;
+        disarm();
+        releaseHold();
+    }
+    function armFrameWatch() {
+        media.addEventListener('loadeddata', frameArrived);
+        media.addEventListener('canplay', frameArrived);
+        media.addEventListener('seeked', frameArrived);
+        media.addEventListener('playing', frameArrived);
+        watchdog = setTimeout(() => {
+            watchdog = null;
+            if (settled) return;
+            if (frameReady()) {
+                disarm();
+                releaseHold();
+            } else failed();
+        }, METADATA_TIMEOUT_MS);
+        if (watchdog && typeof watchdog.unref === 'function') watchdog.unref();
+    }
+    const failed = () => {
+        if (settled) return;
+        settled = true;
+        disarm();
+        off('loadedmetadata', loaded);
+        off('error', failed);
+        if (token !== playToken || media.getAttribute('src') !== fullUrl || !cardOnScreen(card)) {
+            releaseHold();
+            return;
+        }
+        const position = Number(media.currentTime);
+        // The recovery takes its own hold before this one ends, so no ahead
+        // fetch slips in ahead of the retry.
+        recoverFromHandoff(index, {
+            resumeAt: metadataSeen && Number.isFinite(position) ? position : resumeAt,
+            // After the metadata the viewer may have paused it since.
+            wasPaused: metadataSeen ? Boolean(media.paused) : viewerPaused,
+        }).catch(() => {});
+        releaseHold();
+    };
+    function stalled() {
+        if (metadataSeen || settled || (Number(media.readyState) || 0) >= 1) return;
+        failed();
+    }
+    const loaded = () => {
+        if (metadataSeen || settled) return;
+        metadataSeen = true;
+        disarm();
+        off('loadedmetadata', loaded);
+        if (token !== playToken || media.getAttribute('src') !== fullUrl || !cardOnScreen(card)) {
+            off('error', failed);
+            releaseHold();
+            return;
+        }
+        // Every position is restored, 0 included: a manual seek back to the
+        // start beats the start offset the new resource just applied.
+        restorePosition(media, resumeAt);
+        // Armed after the seek, always: a frame decoded at the opening
+        // position says nothing about the resume position.
+        armFrameWatch();
+        // Resume, unless the viewer had paused it or an ad holds the screen.
+        if (viewerPaused) return;
+        if (preloadsHeldForAd) {
+            pausedForAd = true;
+            return;
+        }
+        media.muted = isMuted;
+        const pending = media.play();
+        if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+    };
+    media.addEventListener('error', failed, { once: true });
+    media.addEventListener('loadedmetadata', loaded, { once: true });
+    media.addEventListener('stalled', stalled);
+    watchdog = setTimeout(() => {
+        watchdog = null;
+        if (metadataSeen || settled) return;
+        if ((Number(media.readyState) || 0) >= 1) loaded();
+        else failed();
+    }, METADATA_TIMEOUT_MS);
+    // Never keeps a Node test process alive; a number in the browser.
+    if (watchdog && typeof watchdog.unref === 'function') watchdog.unref();
+}
+
+function restorePosition(media, at) {
+    const target = Number(at);
+    if (!media || !Number.isFinite(target) || target < 0) return;
+    if (Math.abs((Number(media.currentTime) || 0) - target) < 0.05) return;
+    try { media.currentTime = target; } catch { /* not seekable yet */ }
+}
+
+// How long a recovered card's resume seek may take to show a frame at the
+// resume position before that ladder step counts as failed.
+const RESUME_SEEK_TIMEOUT_MS = 6000;
+
+// Resolves true once the element has a frame at its (possibly just seeked)
+// position: readyState >= 2 and no seek pending. false on an error or when
+// that does not happen within timeoutMs. A frame decoded at the opening
+// position while the resume seek is still running does not count.
+function resumeLanded(media, timeoutMs = RESUME_SEEK_TIMEOUT_MS) {
+    const landed = () => (Number(media.readyState) || 0) >= 2 && !media.seeking && !media.error;
+    if (landed()) return Promise.resolve(true);
+    if (typeof media.addEventListener !== 'function') return Promise.resolve(false);
+    return new Promise((resolve) => {
+        const events = ['seeked', 'loadeddata', 'canplay', 'playing'];
+        let settled = false;
+        let timer = null;
+        const finish = (ok) => {
+            if (settled) return;
+            settled = true;
+            if (timer != null) clearTimeout(timer);
+            events.forEach((name) => media.removeEventListener(name, check));
+            media.removeEventListener('error', fail);
+            resolve(ok);
+        };
+        function check() {
+            if (landed()) finish(true);
+        }
+        function fail() {
+            finish(false);
+        }
+        events.forEach((name) => media.addEventListener(name, check));
+        media.addEventListener('error', fail);
+        timer = setTimeout(() => finish(landed()), timeoutMs);
+        if (timer && typeof timer.unref === 'function') timer.unref();
+    });
+}
+
+function forcedModeFor(sourceId) {
+    return (playbackConfig.sources && playbackConfig.sources[sourceId]) || playbackConfig.mode || 'auto';
+}
+
+// What one ahead card would fetch first: the URL of the ladder step it will
+// start on (CDN for direct, the media origin for a relay step), built by the
+// same helpers the player uses.
+async function describeDirectCard(index, signal) {
     const video = videos[index];
     if (!video) return null;
-    let playback = video.playback;
+    const sourceId = sourceOf(video);
+    const forced = forcedModeFor(sourceId);
+    if (forced === 'embed') return { url: '', eligible: false };
+    let playback;
     try {
-        if (!playback || !playback.url || playback.kind === 'resolve') playback = await resolvePlayback(video, false);
+        playback = await preloadPlayback(video, signal);
     } catch {
         return null;
     }
-    const sourceId = sourceOf(video);
+    if (videos[index] !== video || !playback) return null;
+    const hls = isHls(playback);
+    const needsProxy = playbackNeedsProxy(playback);
+    // 85po CDN files have no CORS for fetch(); warm the next 2 with a
+    // hidden <video> instead, never through the media relay.
+    if (Logic.directPrebufferEligible({ sourceId, playback, hls, needsProxy })) {
+        const durationSec = Logic.parseClock(video.duration);
+        return Logic.hiddenVideoTarget(playback, {
+            durationSec,
+            startSec: Logic.startPosition(Logic.startOffsetFor(playbackConfig, sourceId), durationSec),
+        });
+    }
+    const modes = Logic.orderModes(
+        modesFor(forced, hls, needsProxy),
+        forced === 'auto' ? ladderMemory.get(sourceId, hls ? 'hls' : 'file') : null
+    );
+    const target = Logic.preloadTarget({
+        mode: modes[0],
+        playback,
+        sourceId,
+        hls,
+        needsProxy,
+        origin: relayOrigin(),
+    });
+    if (!target) return { url: '', eligible: false };
+    // Safari / iOS play HLS natively and fetch every segment themselves.
+    // Where hls.js also works (Media Source / ManagedMediaSource), a card
+    // whose preload holds segments in memory plays through hls.js instead
+    // (mountHls), so those bytes reach the player. Only a native-only
+    // browser is cache-only: the playlist and the first segments the HTTP
+    // cache can reuse warm it, and the first one it cannot ends the warm-up.
+    const nativeHls = target.kind === 'hls' && nativeHlsPlayer() && !hlsJsAvailable();
+    const durationSec = Logic.parseClock(video.duration);
+    let url = target.url;
+    // Playlists name their segments relative to their own absolute URL.
+    if (target.kind === 'hls') {
+        try {
+            url = new URL(url, window.location.href).href;
+        } catch {
+            return { url: '', eligible: false };
+        }
+    }
     return {
-        url: playback && playback.url,
-        durationSec: Logic.parseClock(video.duration),
-        eligible: Logic.directPrebufferEligible({
-            sourceId,
-            playback,
-            hls: isHls(playback),
-            needsProxy: playbackNeedsProxy(playback),
-        }),
+        url,
+        // A relayed file is fetched as a relay prefix (its own server pool);
+        // the blob is still matched against the URL the player plays.
+        fetchUrl: target.kind === 'hls' ? url : (target.fetchUrl || url),
+        kind: target.kind,
+        relaySlot: target.relaySlot,
+        nativeHls,
+        // Native-only and the CDN's segments are no-store: the relay head
+        // playlist whose opening segments the native player can reuse.
+        headUrl: nativeHls ? Logic.relayHeadPlaylistUrl(url, Logic.DIRECT_PREBUFFER_SECONDS) : '',
+        durationSec,
+        // Informational only: both an HLS warm-up and a file prefix cover
+        // the first ~10 s from 0; the offset is applied on play.
+        startSec: Logic.startPosition(Logic.startOffsetFor(playbackConfig, sourceId), durationSec),
+        eligible: true,
     };
 }
 
-// Next direct MP4s (85po only): cap the byte fetch now. The card on screen
+// The card whose playback has started (Logic.preloadGateOpen). Until then
+// ahead cards keep what they have but fetch nothing new.
+let preloadStartedIndex = -1;
+
+// Next cards: cap each fetch at ~10 s, nearest first. The card on screen
 // stays with the ladder until it has been watched for DIRECT_PREBUFFER_DWELL_MS.
 function primeDirectPrebuffer(index, dwellMs = 0) {
-    if (!directFeedActive()) return;
-    const constrained = Logic.connectionConstrained(browserConnection());
-    const key = `${index}:${dwellMs}:${constrained ? 1 : 0}:${videos.length}`;
+    if (!prebufferFeedActive()) return;
+    // A sync after the dwell (a yield, a connection change, new cards)
+    // keeps the card on screen on its full URL.
+    if (directDwellIndex === index) dwellMs = Math.max(dwellMs, Logic.DIRECT_PREBUFFER_DWELL_MS);
+    const policy = Logic.preloadPolicy(browserConnection());
+    const started = preloadStartedIndex === index;
+    // Rendered cards count too: a prefix that finished before its card
+    // existed is attached by the sync that runs once the card is added.
+    const rendered = videoFeed.querySelectorAll('.video-card').length;
+    const key = `${index}:${dwellMs}:${Logic.preloadPolicyKey(policy)}:${started ? 1 : 0}:${videos.length}:${rendered}`;
     if (key === directPrimeKey) return;
     directPrimeKey = key;
     const previousIndex = directSession.currentIndex();
@@ -841,15 +1346,18 @@ function primeDirectPrebuffer(index, dwellMs = 0) {
         currentIndex: index,
         total: videos.length,
         dwellMs,
-        constrained,
+        policy,
+        started,
         previousIndex,
     });
+    // Mark ahead cards so stopCard/releasePrebuffer reach the session. An
+    // existing mark may be the session's own slot object: never write to
+    // it (its `action` decides how the session cleans it up).
     decision.actions.forEach((action) => {
         if (action.action === 'cancel' || action.index === index) return;
         const card = cardAt(action.index);
-        if (!card) return;
-        if (!card._prebuffer) card._prebuffer = { pending: true, action: action.action };
-        else card._prebuffer.action = action.action;
+        if (!card || card._prebuffer) return;
+        card._prebuffer = { pending: true };
     });
     directSession.note(index);
     directSession.sync({
@@ -859,7 +1367,7 @@ function primeDirectPrebuffer(index, dwellMs = 0) {
             const card = cardAt(i);
             return card ? card.querySelector('video') : null;
         },
-        describe: (i) => describeDirectCard(i),
+        describe: (i, signal) => describeDirectCard(i, signal),
         onSlot: (i, slot) => {
             const card = cardAt(i);
             if (!card) return;
@@ -869,6 +1377,8 @@ function primeDirectPrebuffer(index, dwellMs = 0) {
 }
 
 let directDwellTimer = null;
+// The card whose dwell (DIRECT_PREBUFFER_DWELL_MS) has passed.
+let directDwellIndex = -1;
 let directPrimeKey = '';
 
 function resetDirectPrime() {
@@ -878,10 +1388,12 @@ function resetDirectPrime() {
 function armDirectDwell(index) {
     if (directDwellTimer) clearTimeout(directDwellTimer);
     directDwellTimer = null;
-    if (!directFeedActive()) return;
+    if (directDwellIndex !== index) directDwellIndex = -1;
+    if (!prebufferFeedActive()) return;
     directDwellTimer = setTimeout(() => {
         directDwellTimer = null;
         if (currentVideoIndex !== index) return;
+        directDwellIndex = index;
         const card = cardAt(index);
         const media = card && card.querySelector('video');
         if (media) Logic.resumeFullBuffer(media);
@@ -920,8 +1432,13 @@ function releaseMedia(media) {
 function stopCard(card) {
     if (!card) return;
     setCardLoading(card, false);
+    card.querySelectorAll('.ad-player').forEach((node) => {
+        if (typeof node._adFinish === 'function') node._adFinish('cancel');
+        else node.remove();
+    });
     card._warmUrl = null;
     card._warmEmbed = false;
+    card._handoffRecovery = null;
     releasePrebuffer(card);
     if (card._hls) {
         card._hls.destroy();
@@ -947,8 +1464,16 @@ function stopCard(card) {
 }
 
 function stopAll() {
+    pausedForAd = false;
     resetDirectPrime();
+    // A new feed: abort every ahead fetch, revoke every blob, and drop
+    // queued work for the old cards.
+    preloadStartedIndex = -1;
+    preloadsHeldForAd = false;
+    abortAheadResolves();
+    if (directSession) directSession.cancelAll();
     if (directDwellTimer) clearTimeout(directDwellTimer);
+    directDwellIndex = -1;
     directDwellTimer = null;
     cancelCardFlush();
     playToken += 1;
@@ -1131,6 +1656,18 @@ function sourceOf(video) {
     return (video && video._sourceId) || currentSource.id;
 }
 
+// One event per newly active card. gtag is the inline snippet on the page;
+// a missing or blocked tag is a no-op and must not affect playback.
+function trackVideoView(video) {
+    try {
+        if (typeof gtag !== 'function' || !video) return;
+        const source = String(sourceOf(video) || '').slice(0, 40);
+        const videoId = video.id == null ? '' : String(video.id).slice(0, 80);
+        if (!source || !videoId) return;
+        gtag('event', 'video_view', { source, video_id: videoId });
+    } catch { /* analytics never blocks playback */ }
+}
+
 // Name and color for a source id; one the server no longer lists (a liked
 // video from a removed source) still gets a chip with its id.
 function sourceInfo(sourceId) {
@@ -1168,8 +1705,46 @@ function resolvePlayback(video, fresh) {
     return request;
 }
 
-async function fetchPlayback(video, fresh) {
-    const response = await fetch(Logic.resolveUrl(sourceOf(video), video.id, fresh));
+// The resolve for an ahead-card preload. It shares a cached answer or a
+// resolve the player already started, but its own request is abortable
+// (signal) and is never registered as video._resolving: playCard must not
+// wait on a background request that a swipe can cancel.
+function preloadPlayback(video, signal) {
+    if (video.playback.kind !== 'resolve') return Promise.resolve(video.playback);
+    const hit = video._resolved;
+    const now = Date.now();
+    if (hit && now - hit.at < Logic.CLIENT_RESOLVE_TTL_MS && Logic.playbackFresh(hit.playback, now)) {
+        return Promise.resolve(hit.playback);
+    }
+    // The player's own resolve is shared, but an abort still frees the
+    // preload's queue place at once instead of waiting for that request.
+    if (video._resolving) return untilAborted(video._resolving, signal);
+    return fetchPlayback(video, false, signal).then((playback) => {
+        if (!video._resolving && playback.kind !== 'embed') video._resolved = { playback, at: Date.now() };
+        return playback;
+    });
+}
+
+function abortedError() {
+    const err = new Error('aborted');
+    err.name = 'AbortError';
+    return err;
+}
+
+// `promise`, or a rejection as soon as `signal` aborts (the promise itself
+// keeps running for whoever else waits on it).
+function untilAborted(promise, signal) {
+    if (!signal) return promise;
+    if (signal.aborted) return Promise.reject(abortedError());
+    return new Promise((resolve, reject) => {
+        const onAbort = () => reject(abortedError());
+        signal.addEventListener('abort', onAbort, { once: true });
+        promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+    });
+}
+
+async function fetchPlayback(video, fresh, signal) {
+    const response = await fetch(Logic.resolveUrl(sourceOf(video), video.id, fresh), signal ? { signal } : undefined);
     const data = await response.json();
     if (!data.ok || !data.playback) {
         if (video.playback.embedUrl) {
@@ -1183,8 +1758,26 @@ async function fetchPlayback(video, fresh) {
     return data.playback;
 }
 
-// The card title from the play page when the listing had none.
-function applyResolvedTitle(card, video, playback) {
+function isLikeButtonPressed(card) {
+    const button = card && card.querySelector('.like-btn');
+    return Boolean(button && (button.getAttribute('aria-pressed') === 'true'
+        || (button.classList && button.classList.contains('liked'))));
+}
+
+function renderLikeCount(card, video, liked) {
+    const el = card.querySelector('.like-count');
+    if (!el) return;
+    const own = liked != null ? Boolean(liked) : isLikeButtonPressed(card);
+    el.textContent = Logic.formatLikeCount(Logic.combinedLikeCount(video, own));
+}
+
+// 85po and Pornhub publish the count on the watch page fetched at resolve.
+function applyResolvedMetadata(card, video, playback) {
+    const likes = Logic.sourceLikes(playback);
+    if (likes != null) {
+        video.stats = { ...video.stats, likes };
+        renderLikeCount(card, video);
+    }
     if (!playback || !playback.title || playback.title === video.title) return;
     video.title = playback.title;
     const node = card.querySelector('.info-title');
@@ -1242,9 +1835,20 @@ function mountEmbed(card, embedUrl) {
         frame.setAttribute('allowfullscreen', '');
         frame.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
         frame.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-presentation');
+        // The ahead-preload gate (afterCurrentStarts) needs this load first,
+        // then the embedded <video> itself (same-origin players only).
+        if (typeof frame.addEventListener === 'function') {
+            frame.addEventListener('load', () => {
+                if (!frame.getAttribute('src')) return;
+                frame._embedLoaded = true;
+            });
+        }
         wrapper.appendChild(frame);
     }
-    if (frame.getAttribute('src') !== embedUrl) frame.src = embedUrl;
+    if (frame.getAttribute('src') !== embedUrl) {
+        frame._embedLoaded = false;
+        frame.src = embedUrl;
+    }
     card.classList.add('embed-shield');
     card.classList.remove('embed-interactive');
     const overlay = card.querySelector('.play-pause-overlay');
@@ -1280,7 +1884,14 @@ function prepareVideo(media) {
     media.playsInline = true;
 }
 
-function waitUntilPlaying(media, stallMs, timeout = 15000) {
+// A prefix blob is all in memory: it decodes within moments or not at all.
+// Waiting longer only delays the full URL (tryMode's blob fallback).
+const PREFIX_START_TIMEOUT_MS = 4000;
+
+// `needFrames` (a prefix blob): only decodable data (HAVE_CURRENT_DATA)
+// counts. Metadata alone, or a currentTime moved by the start-offset seek,
+// is not playback; the step fails and the full URL takes over.
+function waitUntilPlaying(media, stallMs, { timeout = 15000, needFrames = false } = {}) {
     return new Promise((resolve) => {
         if (media.error) {
             resolve(false);
@@ -1292,12 +1903,29 @@ function waitUntilPlaying(media, stallMs, timeout = 15000) {
             resolve(true);
             return;
         }
-        const timer = setTimeout(() => finish(media.readyState >= 1 && !media.error), timeout);
+        const minReady = needFrames ? 2 : 1;
+        const timer = setTimeout(() => finish(media.readyState >= minReady && !media.error), timeout);
+        // A prefix blob that ends before the start offset (Pornhub 5 s) is
+        // fully read and still has nothing at currentTime: fail now, so the
+        // full URL is not held back until the timeout.
+        const bufferedEnd = () => {
+            const ranges = media.buffered;
+            let end = 0;
+            const count = ranges && Number(ranges.length) > 0 ? Number(ranges.length) : 0;
+            for (let i = 0; i < count; i += 1) end = Math.max(end, Number(ranges.end(i)) || 0);
+            return end;
+        };
+        const short = () => needFrames && Logic.prefixShort({
+            readyState: media.readyState,
+            networkState: media.networkState,
+            currentTime: media.currentTime,
+            bufferedEnd: bufferedEnd(),
+        });
         // A 403 MP4 can leave the element at readyState 0 without an error
         // event; give up on it early instead of waiting out the timeout.
         const started = Date.now();
         const stall = setInterval(() => {
-            if (Logic.mediaStalled({
+            if (short() || Logic.mediaStalled({
                 readyState: media.readyState,
                 networkState: media.networkState,
                 elapsedMs: Date.now() - started,
@@ -1309,7 +1937,11 @@ function waitUntilPlaying(media, stallMs, timeout = 15000) {
                 finish(false);
                 return;
             }
-            if (media.currentTime > 0 || media.readyState >= 2) finish(true);
+            if (media.readyState >= 2 || (!needFrames && media.currentTime > 0)) {
+                finish(true);
+                return;
+            }
+            if (short()) finish(false);
         };
         const bad = () => finish(false);
         let settled = false;
@@ -1321,11 +1953,19 @@ function waitUntilPlaying(media, stallMs, timeout = 15000) {
             media.removeEventListener('timeupdate', ok);
             media.removeEventListener('loadeddata', ok);
             media.removeEventListener('error', bad);
+            if (needFrames) {
+                media.removeEventListener('seeked', ok);
+                media.removeEventListener('suspend', ok);
+            }
             resolve(success);
         }
         media.addEventListener('timeupdate', ok);
         media.addEventListener('loadeddata', ok);
         media.addEventListener('error', bad);
+        if (needFrames) {
+            media.addEventListener('seeked', ok);
+            media.addEventListener('suspend', ok);
+        }
     });
 }
 
@@ -1345,7 +1985,9 @@ function mountFile(card, index, url, stallMs) {
     // A preloaded element already holds this URL and keeps its buffer.
     if (media.getAttribute('src') !== playSrc) media.src = playSrc;
     if (directFeedActive()) watchDirectCap(media, index);
-    const started = waitUntilPlaying(media, stallMs);
+    const started = waitUntilPlaying(media, stallMs, warmSrc
+        ? { timeout: PREFIX_START_TIMEOUT_MS, needFrames: true }
+        : undefined);
     const playPromise = media.play();
     if (playPromise) playPromise.catch(() => {});
     return started;
@@ -1359,25 +2001,190 @@ function useNativeHls(media) {
     return !!media.canPlayType('application/vnd.apple.mpegurl');
 }
 
+// Whether this browser plays HLS with its native player (decided once). The
+// native player has no fragment loader to hand held segments to.
+let nativeHlsCached = null;
+function nativeHlsPlayer() {
+    if (nativeHlsCached == null) {
+        try {
+            nativeHlsCached = useNativeHls(document.createElement('video'));
+        } catch {
+            nativeHlsCached = false;
+        }
+    }
+    return nativeHlsCached;
+}
+
+// hls.js with a fragment loader to hand held segments to. On Safari this is
+// true where Media Source (or iOS 17.1+ ManagedMediaSource) exists.
+function hlsJsAvailable() {
+    try {
+        return Boolean(window.Hls && window.Hls.isSupported()
+            && window.Hls.DefaultConfig && window.Hls.DefaultConfig.loader);
+    } catch {
+        return false;
+    }
+}
+
+// The card's preload holds HLS segments in memory (responses the HTTP cache
+// cannot hand back), waiting for hls.js's fragment loader.
+function cardHoldsHlsSegments(card) {
+    const slot = card && card._prebuffer;
+    return Boolean(slot && slot.kind === 'hls' && slot.held && slot.held.size > 0);
+}
+
+// How long Safari's own player gets to deliver metadata after the switch.
+const NATIVE_HLS_FALLBACK_TIMEOUT_MS = (typeof DirectPrebuffer !== 'undefined' && DirectPrebuffer.HANDOFF_TIMEOUT_MS) || 6000;
+
+// Safari played a card through hls.js only because its preload held
+// segments (mountHls), and hls.js hit a fatal error after the first frame.
+// Safari's own player can play the same URL: switch to it at the same
+// position (paused stays paused). If that fails too, the card goes back
+// through its ladder from there (recoverFromHandoff).
+function fallBackToNativeHls(card, index, url, hls, token) {
+    if (card._hls !== hls) return;
+    const media = card.querySelector('video');
+    const resumeAt = media ? Number(media.currentTime) || 0 : 0;
+    const wasPaused = media ? Boolean(media.paused) : false;
+    hls.destroy();
+    card._hls = null;
+    releasePrebuffer(card);
+    if (!media || token !== playToken || !cardOnScreen(card)) return;
+    if (media.dataset) media.dataset.prebufferFull = '1';
+    // Ahead fetches stop before Safari's player asks for the playlist and
+    // restart once the resume position has a frame (or the switch failed):
+    // on a shared connection the playlist would otherwise queue behind them.
+    const session = directSession;
+    let hold = session && typeof session.holdForeground === 'function' && Number.isInteger(index)
+        ? session.holdForeground(index)
+        : null;
+    const releaseHold = () => {
+        if (hold && session) session.releaseForeground(hold);
+        hold = null;
+    };
+    media.preload = 'auto';
+    media.src = url;
+    // Neither loadedmetadata nor error may ever come (a stalled relay or
+    // CDN): a 'stalled' with no metadata yet, or no metadata within the
+    // handoff timeout, counts as a failure too, so the card never sits
+    // paused at readyState 0.
+    let timer = null;
+    const off = () => {
+        media.removeEventListener('loadedmetadata', loaded);
+        media.removeEventListener('error', failed);
+        media.removeEventListener('stalled', stalledBeforeMetadata);
+        if (timer != null) clearTimeout(timer);
+        timer = null;
+    };
+    const stillHere = () => token === playToken && !card._hls
+        && media.getAttribute('src') === url && cardOnScreen(card);
+    function stalledBeforeMetadata() {
+        if ((Number(media.readyState) || 0) >= 1) return;
+        failed();
+    }
+    function loaded() {
+        off();
+        if (!stillHere()) {
+            releaseHold();
+            return;
+        }
+        restorePosition(media, resumeAt);
+        if (!wasPaused) {
+            if (preloadsHeldForAd) {
+                pausedForAd = true;
+            } else {
+                media.muted = isMuted;
+                const pending = media.play();
+                if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+            }
+        }
+        // Metadata is not enough: the resume seek must land too. An error or
+        // a seek that never lands sends the card back through its ladder
+        // instead of leaving it at readyState 1 for good.
+        resumeLanded(media).then((ok) => {
+            if (!ok && stillHere()) recoverFromHandoff(index, { resumeAt, wasPaused }).catch(() => {});
+            releaseHold();
+        }, () => releaseHold());
+    }
+    // The recovery takes its own hold before this one ends.
+    function failed() {
+        off();
+        if (stillHere()) recoverFromHandoff(index, { resumeAt, wasPaused }).catch(() => {});
+        releaseHold();
+    }
+    media.addEventListener('loadedmetadata', loaded);
+    media.addEventListener('error', failed);
+    media.addEventListener('stalled', stalledBeforeMetadata);
+    timer = setTimeout(() => {
+        timer = null;
+        // Metadata is there but its event was missed: carry on.
+        if ((Number(media.readyState) || 0) >= 1) loaded();
+        else failed();
+    }, NATIVE_HLS_FALLBACK_TIMEOUT_MS);
+}
+
+// The relay head playlist a native-only card's preload warmed for `url`
+// (DirectPrebuffer fillHls, slot.playUrl), or ''.
+function warmedHeadPlaylist(card, url) {
+    const slot = card && card._prebuffer;
+    if (!slot || slot.kind !== 'hls' || !slot.warmed || !slot.playUrl || !slot.url) return '';
+    try {
+        const base = window.location.href;
+        return new URL(slot.url, base).href === new URL(url, base).href ? slot.playUrl : '';
+    } catch {
+        return '';
+    }
+}
+
+// The native player plays the warmed head playlist (its opening segments
+// come from the HTTP cache). If that does not start, the step tries the
+// plain playlist once before it counts as failed.
+function mountNativeHead(card, index, url, headUrl, stallMs) {
+    const token = playToken;
+    return mountFile(card, index, headUrl, stallMs).then((ok) => {
+        if (ok || token !== playToken || !cardOnScreen(card)) return ok;
+        clearMedia(card);
+        return mountFile(card, index, url, stallMs);
+    });
+}
+
 function mountHls(card, index, url, stallMs) {
     const media = card.querySelector('video');
     media.style.display = '';
     prepareVideo(media);
-    if (useNativeHls(media)) {
+    // Safari normally plays HLS natively. A card whose preload holds
+    // segments in memory plays through hls.js when it can, so those bytes
+    // are used instead of being downloaded again by the native player.
+    const nativeCapable = useNativeHls(media);
+    if (nativeCapable && !(hlsJsAvailable() && cardHoldsHlsSegments(card))) {
+        const headUrl = warmedHeadPlaylist(card, url);
+        // Nothing held for this card can be used by the native player: free it.
+        releasePrebuffer(card);
+        if (headUrl) return mountNativeHead(card, index, url, headUrl, stallMs);
         return mountFile(card, index, url, stallMs);
     }
+    const token = playToken;
     if (!window.Hls || !window.Hls.isSupported()) return Promise.resolve(false);
     if (card._hls) {
         card._hls.destroy();
         card._hls = null;
     }
-    const hls = new window.Hls({
+    const hlsConfig = {
         enableWorker: true,
         lowLatencyMode: false,
         maxBufferLength: 8,
         maxMaxBufferLength: 14,
         maxBufferSize: 8 * 1000 * 1000,
-    });
+    };
+    // Opening segments an ahead preload kept in memory (the CDN marked them
+    // no-store, so the HTTP cache would not have them) are served from there.
+    if (directSession && window.Hls.DefaultConfig && window.Hls.DefaultConfig.loader) {
+        hlsConfig.fLoader = DirectPrebuffer.cachedLoaderClass(
+            window.Hls.DefaultConfig.loader,
+            (segmentUrl, range) => directSession.takeSegment(segmentUrl, range)
+        );
+    }
+    const hls = new window.Hls(hlsConfig);
     card._hls = hls;
     return new Promise((resolve) => {
         let settled = false;
@@ -1413,7 +2220,11 @@ function mountHls(card, index, url, stallMs) {
         }, stallMs || 8000);
         frameEvents.forEach((name) => media.addEventListener(name, progress));
         hls.on(window.Hls.Events.ERROR, (_, data) => {
-            if (data && data.fatal) finish(false);
+            if (!data || !data.fatal) return;
+            // Before the first frame mountHlsStep retries natively; after
+            // it, a Safari card switches to the native player here.
+            if (!settled) finish(false);
+            else if (nativeCapable) fallBackToNativeHls(card, index, url, hls, token);
         });
         hls.on(window.Hls.Events.FRAG_LOADED, () => {
             fragmentLoaded = true;
@@ -1433,9 +2244,9 @@ function isHls(playback) {
     return Boolean(playback && (playback.kind === 'hls' || (playback.url && /\.m3u8(\?|$)/i.test(playback.url))));
 }
 
-function clearMedia(card) {
+function clearMedia(card, keepPrebuffer) {
     card._warmUrl = null;
-    releasePrebuffer(card);
+    if (!keepPrebuffer) releasePrebuffer(card);
     if (card._hls) {
         card._hls.destroy();
         card._hls = null;
@@ -1444,20 +2255,59 @@ function clearMedia(card) {
 }
 
 // The element was preloaded with exactly the URL this step is about to play.
+// A prebuffered blob counts for the step whose URL it was cut from (the CDN
+// file for direct, the media-origin relay URL for proxy).
 function holdsWarmMedia(card, mode, playback) {
-    if (mode !== 'direct' || !playback || isHls(playback)) return false;
+    if ((mode !== 'direct' && mode !== 'proxy') || !playback || isHls(playback)) return false;
     const media = card.querySelector('video');
     if (!media || media.error) return false;
-    if (card._prebuffer && card._prebuffer.url === playback.url
+    const video = videos[Number(card.dataset.index)];
+    const playUrl = mode === 'proxy' ? mediaProxy(video ? sourceOf(video) : '', playback.url) : playback.url;
+    if (card._prebuffer && card._prebuffer.url === playUrl
         && Logic.warmDirectSrc(card._prebuffer, media.getAttribute('src'))) return true;
-    if (!card._warmUrl) return false;
+    if (mode !== 'direct' || !card._warmUrl) return false;
     return card._warmUrl === playback.url && media.getAttribute('src') === playback.url;
 }
 
-async function tryMode(mode, playback, card, index) {
+// An HLS step about to mount hls.js on a card whose preload kept segments
+// in memory (no-store responses). The session slot must outlive the
+// element reset: hls.js takes those segments through its fragment loader
+// (directSession.takeSegment), and releasing the slot first would discard
+// them and fetch them again. The slot is released when the card is left.
+function holdsHlsPrefix(card, mode, playback) {
+    if (mode !== 'direct' && mode !== 'playlist-proxy' && mode !== 'proxy') return false;
+    if (!playback || !isHls(playback)) return false;
+    const slot = card && card._prebuffer;
+    if (!slot || slot.kind !== 'hls') return false;
+    // A native-only player (no hls.js) cannot take held segments; it keeps
+    // only a warmed relay head playlist (slot.playUrl), which it plays.
+    // Safari with hls.js support mounts hls.js for held segments (mountHls).
+    if (nativeHlsPlayer() && !hlsJsAvailable()) return Boolean(slot.playUrl);
+    return Boolean(slot.held && slot.held.size > 0);
+}
+
+// An HLS step. On Safari a card holding preloaded segments plays through
+// hls.js (mountHls); if hls.js fails there, the same URL is tried once more
+// in Safari's native player before the step counts as failed, so a held
+// prefix never breaks a stream the native player can play. Decided before
+// mounting: hls.js takes the held segments while it runs.
+async function mountHlsStep(card, index, url, stallMs, stillCurrent) {
+    const media = card.querySelector('video');
+    const viaPrefix = Boolean(media) && useNativeHls(media) && hlsJsAvailable() && cardHoldsHlsSegments(card);
+    const played = await mountHls(card, index, url, stallMs);
+    if (played || !viaPrefix || !stillCurrent()) return played;
+    // Releases the slot, so mountHls now takes the native path.
+    clearMedia(card);
+    return mountHls(card, index, url, stallMs);
+}
+
+async function tryMode(mode, playback, card, index, isCurrent) {
+    // A swipe during a step makes this attempt stale: it must not start a
+    // second request (the full file) on a card that is now offscreen.
+    const stillCurrent = typeof isCurrent === 'function' ? isCurrent : () => true;
     // Keep what the preload buffered; anything else starts clean.
     if (holdsWarmMedia(card, mode, playback)) card._warmUrl = null;
-    else clearMedia(card);
+    else clearMedia(card, holdsHlsPrefix(card, mode, playback));
     const stallMs = Logic.stepTimeoutMs(mode);
     const sourceId = sourceOf(videos[index]);
     const embedUrl = (playback && playback.embedUrl) || (videos[index] && videos[index].playback.embedUrl);
@@ -1470,21 +2320,39 @@ async function tryMode(mode, playback, card, index) {
     const hls = isHls(playback);
     let played = false;
     if (mode === 'direct') {
-        played = hls ? await mountHls(card, index, playback.url, stallMs) : await mountFile(card, index, playback.url, stallMs);
+        const fromBlob = !hls && playsPrefixBlob(card, playback.url);
+        played = hls ? await mountHlsStep(card, index, playback.url, stallMs, stillCurrent) : await mountFile(card, index, playback.url, stallMs);
         // A truncated faststart blob can fail to decode. Drop it and play
         // the full URL on the same direct step so a bad prefix does not
-        // fall through to the relay.
-        if (!played && !hls && card._prebuffer && card._prebuffer.blobUrl) {
+        // fall through to the relay. Decided before mounting: the element's
+        // error handler may already have released the slot.
+        if (!played && fromBlob) {
+            if (!stillCurrent()) return false;
             clearMedia(card);
             played = await mountFile(card, index, playback.url, stallMs);
         }
     } else if (mode === 'playlist-proxy' && hls) {
-        played = await mountHls(card, index, playlistProxy(sourceId, playback.url), stallMs);
+        played = await mountHlsStep(card, index, playlistProxy(sourceId, playback.url), stallMs, stillCurrent);
     } else if (mode === 'proxy') {
         const proxied = mediaProxy(sourceId, playback.url);
-        played = hls ? await mountHls(card, index, proxied, stallMs) : await mountFile(card, index, proxied, stallMs);
+        const fromBlob = !hls && playsPrefixBlob(card, proxied);
+        played = hls ? await mountHlsStep(card, index, proxied, stallMs, stillCurrent) : await mountFile(card, index, proxied, stallMs);
+        // Same as direct: a prefix blob that does not decode falls back to
+        // the full relay URL on this step.
+        if (!played && fromBlob) {
+            if (!stillCurrent()) return false;
+            clearMedia(card);
+            played = await mountFile(card, index, proxied, stallMs);
+        }
     }
     return played;
+}
+
+// mountFile(card, ..., url) is about to play the prefix blob cut from `url`.
+function playsPrefixBlob(card, url) {
+    const media = card.querySelector('video');
+    return Boolean(media && card._prebuffer && card._prebuffer.url === url
+        && Logic.warmDirectSrc(card._prebuffer, media.getAttribute('src')));
 }
 
 let syncPlay = false;
@@ -1505,12 +2373,24 @@ async function playCard(index) {
     syncPlay = true;
     activePlay = index;
     const token = ++playToken;
+    const leftIndex = currentVideoIndex;
     currentVideoIndex = index;
+    trackVideoView(video);
     const playStartedAt = performance.now();
     const timingKind = firstPlayDone ? 'swipe' : 'startup';
     card._warmEmbed = false;
+    // Ahead cards hold (no new fetches) until this card has started.
+    preloadStartedIndex = -1;
+    if (leftIndex !== index) directDwellIndex = -1;
+    preloadsHeldForAd = false;
+    // いいね一覧 ahead resolves belong to the card just left.
+    abortAheadResolves();
     primeDirectPrebuffer(index);
     try {
+        // The card just left is never kept as an ahead preload, even when a
+        // backward swipe puts it in the window: it holds the full file (and
+        // maybe an hls.js loader). It gets a fresh ~10 s prefix later.
+        if (leftIndex !== index) stopCard(cardAt(leftIndex));
         videoFeed.querySelectorAll('.video-card').forEach((other, otherIndex) => {
             if (otherIndex === index) return;
             if (!isWarmAhead(other, otherIndex, index)) stopCard(other);
@@ -1544,7 +2424,7 @@ async function playCard(index) {
         playback = { kind: 'embed', url: video.playback.embedUrl, embedUrl: video.playback.embedUrl, error: err.message };
     }
     if (!current()) return;
-    applyResolvedTitle(card, video, playback);
+    applyResolvedMetadata(card, video, playback);
     playTimings.add(`${sourceId}:${timingKind}-resolve`, performance.now() - playStartedAt);
 
     const ladderKind = () => (isHls(playback) ? 'hls' : 'file');
@@ -1553,6 +2433,12 @@ async function playCard(index) {
         forced === 'auto' ? ladderMemory.get(sourceId, ladderKind()) : null
     );
     let modes = orderedModes();
+
+    if (adsRuntime && typeof adsRuntime.hidePause === 'function') adsRuntime.hidePause(card);
+    try {
+        if (adsRuntime && typeof adsRuntime.playPreroll === 'function') await adsRuntime.playPreroll(card, sourceId);
+    } catch { /* a failed pre-roll must not block the video */ }
+    if (!current()) return;
 
     let resolvedOnceMore = false;
     let steps = 0;
@@ -1563,7 +2449,7 @@ async function playCard(index) {
         await yieldToBrowser();
         if (!current()) return;
         const stepStartedAt = performance.now();
-        let ok = await tryMode(mode, playback, card, index);
+        let ok = await tryMode(mode, playback, card, index, current);
         // Time spent in this step alone, so failure waits can be told apart.
         if (current()) playTimings.add(`${sourceId}:step-${mode}-${ok ? 'ok' : 'fail'}`, performance.now() - stepStartedAt);
         if (Logic.shouldReResolve({
@@ -1587,6 +2473,7 @@ async function playCard(index) {
                 /* otherwise keep the previous URL */
             }
             if (!current()) return;
+            applyResolvedMetadata(card, video, playback);
             modes = orderedModes();
             i = -1;
             continue;
@@ -1604,7 +2491,7 @@ async function playCard(index) {
             const indicator = document.getElementById('scrollIndicator');
             if (indicator && index > 0) indicator.classList.add('hidden');
             armDirectDwell(index);
-            preloadAhead(index);
+            afterCurrentStarts(card, index, () => preloadAhead(index));
             return;
         }
         // The remembered step stopped working: forget it right away.
@@ -1614,6 +2501,132 @@ async function playCard(index) {
         clearMedia(card);
     }
     if (!current()) return;
+    activePlay = -1;
+    skipAfter(card, index, attempt, 'この動画を再生できませんでした。次へ進みます');
+}
+
+// The prefix-to-full-URL handoff (DirectPrebuffer, after the 3 s dwell)
+// failed before the full file's metadata arrived. The card on screen goes
+// back through its ladder (direct -> playlist-proxy -> proxy -> embed) from
+// the same position, with one fresh resolve if every step fails, and is
+// skipped like any unplayable card at the end. No pre-roll: it already ran.
+// While an in-feed ad holds the screen nothing of this card may mount
+// behind it (above all not an embed iframe, which cannot be paused): the
+// recovery waits on the card and runs when the viewer scrolls back to it
+// (resumeHandoffRecovery, from reopenPreloads).
+function deferHandoffRecovery(card, state) {
+    // The failed (or half-mounted) source must not keep loading meanwhile.
+    clearMedia(card);
+    card._handoffRecovery = { resumeAt: state.resumeAt, wasPaused: state.wasPaused, token: playToken };
+    if (!state.wasPaused) pausedForAd = true;
+}
+
+function resumeHandoffRecovery(index) {
+    const card = cardAt(index);
+    const pending = card && card._handoffRecovery;
+    if (!pending) return false;
+    card._handoffRecovery = null;
+    if (pending.token !== playToken || index !== currentVideoIndex || activePlay !== index) return false;
+    recoverFromHandoff(index, pending).catch(() => {});
+    return true;
+}
+
+async function recoverFromHandoff(index, { resumeAt = 0, wasPaused = false } = {}) {
+    const card = cardAt(index);
+    const video = videos[index];
+    if (!card || !video || !cardOnScreen(card)) return;
+    card._prebuffer = null;
+    card._handoffRecovery = null;
+    if (preloadsHeldForAd) {
+        deferHandoffRecovery(card, { resumeAt, wasPaused });
+        return;
+    }
+    // The retry owns the network like the handoff it replaces: ahead fetches
+    // stop before its first request (taken synchronously, before any await,
+    // so the caller's own hold can end after this call without letting them
+    // restart) and resume once the ladder is done, whatever the outcome.
+    const session = typeof directSession === 'undefined' ? null : directSession;
+    const hold = session && typeof session.holdForeground === 'function' && Number.isInteger(index)
+        ? session.holdForeground(index)
+        : null;
+    try {
+        await runHandoffLadder(card, video, index, resumeAt, wasPaused);
+    } finally {
+        if (hold) session.releaseForeground(hold);
+    }
+}
+
+async function runHandoffLadder(card, video, index, resumeAt, wasPaused) {
+    const sourceId = sourceOf(video);
+    const attempt = { token: playToken, index, sourceId };
+    const current = () => Logic.playbackCurrent(attempt, playbackState()) && activePlay === index;
+    const forced = forcedModeFor(sourceId);
+    setCardLoading(card, true);
+    let steps = 0;
+    for (let round = 0; round < 2 && steps < MAX_LADDER_STEPS; round += 1) {
+        let playback = video.playback;
+        try {
+            playback = await resolvePlayback(video, round > 0);
+        } catch (err) {
+            if (!current()) return;
+            if (err && err.unavailable) break;
+        }
+        if (!current()) return;
+        const hls = isHls(playback);
+        const modes = Logic.orderModes(
+            modesFor(forced, hls, playbackNeedsProxy(playback)),
+            forced === 'auto' ? ladderMemory.get(sourceId, hls ? 'hls' : 'file') : null
+        );
+        for (const mode of modes) {
+            if (steps >= MAX_LADDER_STEPS) break;
+            steps += 1;
+            if (!current()) return;
+            // An ad came on screen during the previous step: stop here and
+            // finish when the viewer is back on this card.
+            if (preloadsHeldForAd) {
+                deferHandoffRecovery(card, { resumeAt, wasPaused });
+                return;
+            }
+            const ok = await tryMode(mode, playback, card, index, current);
+            if (!current()) return;
+            if (ok) {
+                const media = card.querySelector('video');
+                // The embed loaded while an ad took the screen: unload it
+                // the same way an ad does for an embed already playing.
+                if (mode === 'embed' && preloadsHeldForAd) suspendPlaybackForAd();
+                if (mode !== 'embed' && media) {
+                    // Past the dwell: this card keeps buffering the full file.
+                    if (media.dataset) media.dataset.prebufferFull = '1';
+                    // 0 included: a manual seek to the start stays there.
+                    restorePosition(media, resumeAt);
+                    if (wasPaused || preloadsHeldForAd) {
+                        if (!media.paused) media.pause();
+                        if (!wasPaused) pausedForAd = true;
+                        showPlayIcon(index, true, false);
+                    }
+                    // The step showed a frame at its opening position; the
+                    // resume seek must land too, or the card would sit at
+                    // readyState 1 for good. A seek that never lands fails
+                    // this step and the ladder moves on.
+                    const landed = await resumeLanded(media);
+                    if (!current()) return;
+                    if (!landed) {
+                        clearMedia(card);
+                        continue;
+                    }
+                }
+                setCardLoading(card, false);
+                return;
+            }
+            clearMedia(card);
+        }
+    }
+    if (!current()) return;
+    // Do not skip ahead underneath an ad either.
+    if (preloadsHeldForAd) {
+        deferHandoffRecovery(card, { resumeAt, wasPaused });
+        return;
+    }
     activePlay = -1;
     skipAfter(card, index, attempt, 'この動画を再生できませんでした。次へ進みます');
 }
@@ -1628,29 +2641,231 @@ function pauseRetainedCard(card) {
 // A card ahead of the current one that holds preloaded media (and is not
 // itself playing: adopting a preload clears these marks).
 function isWarmAhead(card, cardIndex, currentIndex) {
-    if (directFeedActive() && card && card._prebuffer && cardIndex !== currentIndex) {
+    if (prebufferFeedActive() && card && card._prebuffer && cardIndex !== currentIndex) {
         const decision = Logic.directPrebufferDecision({
             currentIndex,
             total: videos.length,
             dwellMs: 0,
-            constrained: Logic.connectionConstrained(browserConnection()),
+            policy: Logic.preloadPolicy(browserConnection()),
         });
         if (decision.actions.some((action) => action.index === cardIndex && action.action !== 'cancel')) return true;
     }
     return Logic.keepWarm(cardIndex, currentIndex) && Boolean(card._warmUrl || card._warmEmbed);
 }
 
-// While a video plays: resolve the next two, buffer the next one and fetch
+const EMBED_GATE_POLL_MS = 500;
+
+// The embedded player's <video>, when the iframe is same-origin (the
+// /embed/pornhub page); null for a cross-origin player or no video yet.
+function embedMediaState(frame) {
+    try {
+        const doc = frame && frame.contentDocument;
+        const player = doc && (doc.getElementById('player') || doc.querySelector('video'));
+        if (!player) return null;
+        return {
+            paused: player.paused,
+            seeking: Boolean(player.seeking),
+            readyState: player.readyState,
+            bufferedAhead: Logic.bufferedAheadSeconds(player.buffered, player.currentTime),
+        };
+    } catch {
+        return null;
+    }
+}
+
+// Ahead preloads start only once the card on screen is playing (or holds
+// enough buffer), so they never compete with its first bytes.
+function afterCurrentStarts(card, index, run) {
+    const media = card.querySelector('video');
+    const frameOf = () => card.querySelector('iframe.embed-player');
+    const open = () => {
+        const frame = frameOf();
+        return Logic.preloadGateOpen({
+            embedded: Boolean(frame),
+            // Set by mountEmbed once the iframe's document has loaded
+            // (cleared while an ad holds the iframe, see suspendPlaybackForAd).
+            embedLoaded: Boolean(frame && frame._embedLoaded),
+            // A cross-origin player gives null here and the gate stays shut.
+            embedMedia: frame && frame._embedLoaded ? embedMediaState(frame) : null,
+            paused: !media || media.paused,
+            seeking: Boolean(media && media.seeking),
+            readyState: media ? media.readyState : 0,
+            bufferedAhead: media ? Logic.bufferedAheadSeconds(media.buffered, media.currentTime) : 0,
+        });
+    };
+    // true: done (ran, or this card is no longer the one playing).
+    const attempt = () => {
+        if (currentVideoIndex !== index || activePlay !== index) return true;
+        // A feed replaced under the same index leaves this card detached:
+        // its poll must stop, not run beside the new card's.
+        if (cardAt(index) !== card) return true;
+        if (preloadsHeldForAd || !open()) return false;
+        preloadStartedIndex = index;
+        run();
+        yieldPreloadsWhenNeeded(card, index, run);
+        return true;
+    };
+    if (attempt()) return;
+    const frame = frameOf();
+    const events = ['playing', 'timeupdate', 'progress', 'canplay', 'canplaythrough', 'seeked'];
+    // The embedded player's events do not reach this page: poll it.
+    let poll = null;
+    const check = () => {
+        if (!attempt()) return;
+        if (media) events.forEach((name) => media.removeEventListener(name, check));
+        if (frame && typeof frame.removeEventListener === 'function') frame.removeEventListener('load', check);
+        if (poll) clearInterval(poll);
+        poll = null;
+    };
+    if (frame && typeof frame.addEventListener === 'function') frame.addEventListener('load', check);
+    if (frame) poll = setInterval(check, EMBED_GATE_POLL_MS);
+    if (media) events.forEach((name) => media.addEventListener(name, check));
+}
+
+// Network Information: Save-Data / 2g / 3g reduce the ahead preloads.
+// A change re-plans the window (and cancels what no longer fits).
+function watchConnection() {
+    const connection = browserConnection();
+    if (!connection || typeof connection.addEventListener !== 'function') return;
+    connection.addEventListener('change', () => {
+        if (!Logic.embedPreloadAllowed(Logic.preloadPolicy(browserConnection()))) {
+            // Save-Data / 2g: stop ahead resolves that would still mount
+            // something, and release whole-element preloads already made.
+            abortAheadResolves();
+            dropWarmEmbeds();
+            dropWarmMedia();
+        }
+        resetDirectPrime();
+        primeDirectPrebuffer(currentVideoIndex);
+    });
+}
+
+// Resolves started by preloadCard (the いいね一覧 ahead cards). Each has its
+// own AbortController and is never shared with the player (video._resolving),
+// so a swipe, an ad, a feed switch or a connection change can drop them.
+const aheadResolves = new Set();
+
+// The gate opened, but the card on screen can need the network again: a
+// seek to an unbuffered spot, or a rebuffer (Logic.preloadMustYield). Ahead
+// fetches would share the connection with its requests, so they yield:
+// running prefix fetches, lookups and いいね一覧 resolves are aborted
+// (finished prefixes stay), the gate closes, and it opens again through
+// afterCurrentStarts once the card plays. The card's own prefix-to-full
+// handoff is re-issued by the same sync (primeDirectPrebuffer remembers
+// the dwell), so yielding never strands it on its prefix.
+// An embed card (the same-origin /embed/pornhub page) plays in the iframe's
+// own <video>; the card's outer <video> is hidden and never seeks, so the
+// iframe's player is the one watched (re-found when the iframe reloads).
+function yieldPreloadsWhenNeeded(card, index, run) {
+    if (typeof card._yieldOff === 'function') card._yieldOff();
+    const frame = card.querySelector('iframe.embed-player');
+    const outer = frame ? null : card.querySelector('video');
+    const playerOf = () => {
+        if (!frame) return outer;
+        try {
+            const doc = frame.contentDocument;
+            return (doc && (doc.getElementById('player') || doc.querySelector('video'))) || null;
+        } catch {
+            return null;
+        }
+    };
+    const events = ['seeking', 'waiting', 'stalled'];
+    let media = null;
+    const listen = (next) => {
+        const element = next && typeof next.addEventListener === 'function' ? next : null;
+        if (element === media) return;
+        if (media) events.forEach((name) => media.removeEventListener(name, check));
+        media = element;
+        if (media) events.forEach((name) => media.addEventListener(name, check));
+    };
+    const onFrameLoad = () => {
+        listen(playerOf());
+        check();
+    };
+    const off = () => {
+        listen(null);
+        if (frame && typeof frame.removeEventListener === 'function') frame.removeEventListener('load', onFrameLoad);
+        if (card._yieldOff === off) card._yieldOff = null;
+    };
+    function check() {
+        if (currentVideoIndex !== index || activePlay !== index || cardAt(index) !== card
+            || preloadStartedIndex !== index) {
+            off();
+            return;
+        }
+        if (!media) return;
+        if (!Logic.preloadMustYield({
+            paused: media.paused,
+            seeking: Boolean(media.seeking),
+            readyState: media.readyState,
+            bufferedAhead: Logic.bufferedAheadSeconds(media.buffered, media.currentTime),
+        })) return;
+        off();
+        preloadStartedIndex = -1;
+        abortAheadResolves();
+        if (directSession) directSession.cancelPending();
+        resetDirectPrime();
+        // started=false: ahead cards hold, the card on screen keeps its step.
+        primeDirectPrebuffer(index);
+        afterCurrentStarts(card, index, run);
+    }
+    card._yieldOff = off;
+    listen(playerOf());
+    if (frame && typeof frame.addEventListener === 'function') frame.addEventListener('load', onFrameLoad);
+}
+
+function abortAheadResolves() {
+    for (const controller of aheadResolves) controller.abort();
+    aheadResolves.clear();
+}
+
+// Save-Data / 2g: a whole-file element preload (preload=auto/metadata on
+// the full URL) ahead of the current card is released.
+function dropWarmMedia() {
+    videoFeed.querySelectorAll('.video-card').forEach((card, cardIndex) => {
+        if (cardIndex === currentVideoIndex || !card._warmUrl) return;
+        card._warmUrl = null;
+        const media = card.querySelector('video');
+        if (media) {
+            releaseMedia(media);
+            media.preload = 'none';
+        }
+    });
+}
+
+// Save-Data / 2g: an autoplaying iframe mounted ahead is taken down.
+function dropWarmEmbeds() {
+    videoFeed.querySelectorAll('.video-card').forEach((card, cardIndex) => {
+        if (cardIndex === currentVideoIndex || !card._warmEmbed) return;
+        card._warmEmbed = false;
+        const frame = card.querySelector('iframe.embed-player');
+        if (frame) frame.remove();
+        card.classList.remove('embed-shield', 'embed-interactive');
+        const exit = card.querySelector('.embed-exit');
+        if (exit) exit.remove();
+        const hint = card.querySelector('.embed-hint');
+        if (hint) hint.remove();
+        const media = card.querySelector('video');
+        if (media) media.style.display = '';
+        const seek = card.querySelector('.video-seek');
+        if (seek) seek.style.display = '';
+    });
+}
+
+// While a video plays. Ranking feeds: the next Logic.PRELOAD_NEXT cards get
+// ~10 s each through the prebuffer session (preload=auto would download
+// whole files). No iframe is mounted ahead there: an embed player cannot be
+// held to ~10 s and would run outside the byte budget and the limiter.
+// The いいね一覧: resolve the next two, buffer the next one and fetch
 // metadata for the one after. Media that needs the full relay is resolved
-// only, because a viewer has just two relay slots and the playing video
-// holds one of them.
+// only, because a viewer has few relay slots and the playing video holds one.
 function preloadAhead(index) {
-    // 85po's next cards are byte-capped. The old preload=auto path would
-    // download the whole MP4 and defeat that cap. Other sources keep it.
-    if (directFeedActive()) {
+    if (prebufferFeedActive()) {
         primeDirectPrebuffer(index);
         return;
     }
+    // The いいね一覧 preloads whole elements: nothing on Save-Data or 2g.
+    if (!Logic.embedPreloadAllowed(Logic.preloadPolicy(browserConnection()))) return;
     for (let offset = 1; offset <= Logic.PRELOAD_AHEAD; offset += 1) preloadCard(index, offset);
 }
 
@@ -1661,11 +2876,17 @@ function preloadCard(index, offset) {
     if (!video || !card) return;
     const sourceId = sourceOf(video);
     const forced = (playbackConfig.sources && playbackConfig.sources[sourceId]) || playbackConfig.mode || 'auto';
-    resolvePlayback(video, false).then((playback) => {
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    if (controller) aheadResolves.add(controller);
+    const signal = controller ? controller.signal : undefined;
+    preloadPlayback(video, signal).then((playback) => {
+        if (signal && signal.aborted) return;
         if (videos[target] !== video || cardAt(target) !== card) return;
         if (currentVideoIndex !== index || activePlay !== index) return;
         if (!bookmarkMode && (!currentSource || currentSource.id !== sourceId)) return;
         if (!playback) return;
+        // The connection may have changed while this resolved.
+        if (!Logic.embedPreloadAllowed(Logic.preloadPolicy(browserConnection()))) return;
         if (forced === 'embed' || playback.kind === 'embed') {
             // An offset iframe must start when it becomes visible, not play
             // past the initial five seconds while the previous card is shown.
@@ -1695,10 +2916,84 @@ function preloadCard(index, offset) {
         media.preload = Logic.preloadLevel(offset);
         card._warmUrl = playback.url;
         media.src = playback.url;
-    }).catch(() => { /* the ladder resolves again when the card plays */ });
+    }).catch(() => { /* the ladder resolves again when the card plays */ })
+        .finally(() => {
+            if (controller) aheadResolves.delete(controller);
+        });
+}
+
+// An in-feed ad took the screen: nothing ahead may keep fetching. Open
+// prefix fetches and resolves are aborted (finished prefixes stay), and
+// the gate closes so no new ones start until the video plays again.
+let preloadsHeldForAd = false;
+
+function holdPreloadsForAd() {
+    preloadsHeldForAd = true;
+    preloadStartedIndex = -1;
+    abortAheadResolves();
+    resetDirectPrime();
+    if (directSession) directSession.cancelPending();
+}
+
+// Back on the video after an ad: preloads start again once it plays.
+function reopenPreloads(index) {
+    preloadsHeldForAd = false;
+    // A handoff recovery that waited behind the ad runs now.
+    resumeHandoffRecovery(index);
+    if (index !== currentVideoIndex || activePlay !== index || preloadStartedIndex === index) return;
+    const card = cardAt(index);
+    if (card) afterCurrentStarts(card, index, () => preloadAhead(index));
 }
 
 let feedObserver = null;
+// Set when the on-screen video was playing and an ad slide took its place.
+// Scrolling back to that same video resumes it; a manual pause does not.
+let pausedForAd = false;
+
+function suspendPlaybackForAd() {
+    holdPreloadsForAd();
+    const card = cardAt(currentVideoIndex);
+    if (!card) return;
+    const frame = card.querySelector('iframe.embed-player');
+    if (frame && frame.getAttribute('src')) {
+        frame.dataset.adHeld = frame.getAttribute('src');
+        // The player is gone until the iframe loads again: the ahead
+        // gate must not reuse the old load.
+        frame._embedLoaded = false;
+        frame.removeAttribute('src');
+        pausedForAd = true;
+        return;
+    }
+    const media = card.querySelector('video');
+    if (media && !media.paused && typeof media.pause === 'function') {
+        media.pause();
+        pausedForAd = true;
+    }
+}
+
+function resumePlaybackAfterAd(index) {
+    if (!pausedForAd || index !== currentVideoIndex) {
+        pausedForAd = false;
+        return;
+    }
+    pausedForAd = false;
+    const card = cardAt(index);
+    if (!card) return;
+    const frame = card.querySelector('iframe.embed-player');
+    if (frame && frame.dataset.adHeld) {
+        const held = frame.dataset.adHeld;
+        frame.dataset.adHeld = '';
+        frame._embedLoaded = false;
+        frame.src = held;
+        return;
+    }
+    const media = card.querySelector('video');
+    if (!media || !media.paused || typeof media.play !== 'function') return;
+    if (!(media.getAttribute('src') || media.currentSrc)) return;
+    media.muted = isMuted;
+    const pending = media.play();
+    if (pending && typeof pending.catch === 'function') pending.catch(() => {});
+}
 
 function setupObserver() {
     // One observer per feed. A new one per render kept the old cards (and
@@ -1706,18 +3001,37 @@ function setupObserver() {
     if (feedObserver) feedObserver.disconnect();
     const observer = new IntersectionObserver((entries) => {
         entries.forEach((entry) => {
+            const isAd = entry.target.classList.contains('ad-card');
             const index = Number(entry.target.dataset.index);
-            if (entry.isIntersecting && entry.intersectionRatio >= 0.6) {
+            const action = window.Ads && window.Ads.feedSlideAction
+                ? window.Ads.feedSlideAction({
+                    isAd,
+                    intersecting: entry.isIntersecting,
+                    ratio: entry.intersectionRatio,
+                    index,
+                }, { pausedForAd, currentIndex: currentVideoIndex })
+                : (isAd ? 'ignore' : (entry.isIntersecting && entry.intersectionRatio >= 0.6 ? 'play' : 'leave'));
+            if (action === 'suspend') {
+                suspendPlaybackForAd();
+                return;
+            }
+            if (action === 'ignore' || isAd || !Number.isInteger(index)) return;
+            if (action === 'resume') resumePlaybackAfterAd(index);
+            if (action === 'play' || action === 'resume') {
+                if (action === 'play') pausedForAd = false;
+                reopenPreloads(index);
                 playCard(index);
                 maybeLoadMore(index);
-            } else if (index !== currentVideoIndex) {
+                return;
+            }
+            if (index !== currentVideoIndex) {
                 if (!isWarmAhead(entry.target, index, currentVideoIndex)) stopCard(entry.target);
                 else pauseRetainedCard(entry.target);
             }
         });
     }, { threshold: [0.6], root: videoFeed });
     feedObserver = observer;
-    videoFeed.querySelectorAll('.video-card').forEach((card) => observer.observe(card));
+    videoFeed.querySelectorAll('.video-card, .ad-card').forEach((card) => observer.observe(card));
 }
 
 function togglePlayPause(index) {
@@ -1729,11 +3043,13 @@ function togglePlayPause(index) {
         return;
     }
     if (media.paused) {
+        if (adsRuntime && typeof adsRuntime.hidePause === 'function') adsRuntime.hidePause(card);
         media.muted = isMuted;
         media.play().then(() => showPlayIcon(index, false, false)).catch(() => {});
     } else {
         media.pause();
         showPlayIcon(index, true, false);
+        if (adsRuntime && typeof adsRuntime.showPause === 'function') adsRuntime.showPause(card, sourceOf(videos[index]));
     }
 }
 
@@ -1789,6 +3105,7 @@ function bindEmbedShield(overlay) {
                 view: window,
             }));
         }
+        noteVideoTap();
     });
     overlay.addEventListener('wheel', (event) => {
         if (!overlay.closest('.embed-shield')) return;
@@ -1804,9 +3121,24 @@ function setupEventListeners(cards) {
     const indexOf = (node) => Number(node.closest('.video-card').dataset.index);
     all('.play-pause-overlay').forEach((overlay) => {
         bindEmbedShield(overlay);
+        overlay.addEventListener('pointerdown', (event) => {
+            if (event.isPrimary === false) return;
+            overlay._tapX = event.clientX;
+            overlay._tapY = event.clientY;
+            overlay._tapMoved = false;
+        });
+        overlay.addEventListener('pointermove', (event) => {
+            if (overlay._tapX == null) return;
+            if (Math.abs(event.clientX - overlay._tapX) > 12 || Math.abs(event.clientY - overlay._tapY) > 12) {
+                overlay._tapMoved = true;
+            }
+        });
         overlay.addEventListener('click', (event) => {
             const card = overlay.closest('.video-card');
+            const swiped = overlay._tapMoved === true;
+            overlay._tapMoved = false;
             if (card && card.classList.contains('embed-shield')) return;
+            if (!swiped) noteVideoTap();
             const now = Date.now();
             const index = Number(overlay.dataset.index);
             if (now - lastTapTime < 400) {
@@ -1849,7 +3181,9 @@ function setupEventListeners(cards) {
         button.addEventListener('click', async (event) => {
             event.stopPropagation();
             const video = videos[indexOf(button)];
-            const url = (video && (video.externalUrl || video.pageUrl)) || location.href;
+            const url = video && video.id != null
+                ? `${location.origin}/v/${encodeURIComponent(sourceOf(video))}/${encodeURIComponent(video.id)}`
+                : location.href;
             if (navigator.share) {
                 try { await navigator.share({ title: sourceInfo(sourceOf(video)).name, url }); } catch { /* dismissed */ }
             } else {
@@ -1880,6 +3214,7 @@ function setupEventListeners(cards) {
             if (url) window.open(url, '_blank', 'noopener,noreferrer');
         });
     });
+    refreshPopunderTriggers();
 }
 
 // Re-read the hidden flags from /api/sources. The server un-hides a source
@@ -1981,6 +3316,11 @@ async function loadVideos(options = {}) {
         rankingPage = 1;
         rankingHasMore = Boolean(data.hasMore);
         videos = Logic.orderFeed(rankingVideos, feedOrder);
+        if (openVideo && openVideo.source === source.id) {
+            const lead = { ...openVideo.video, _sourceId: source.id };
+            videos = [lead, ...videos.filter((item) => String(item.id) !== String(lead.id))];
+            openVideo = null;
+        }
         setFallbackNote(Logic.joinNotes(switchNote, data.fallback ? data.fallbackReason : '', data.notice));
         if (videos.length === 0) {
             showMessage('動画が見つかりませんでした', 'しばらくしてからもう一度お試しください', retryCurrent);
@@ -2035,6 +3375,46 @@ function typingTarget(target) {
     return /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName || '');
 }
 
+// cardAt() is the video at a feed index, so it steps over .ad-card slides.
+// Arrow keys follow the snap list instead, including those ad slides.
+function feedSlides() {
+    const nodes = videoFeed.querySelectorAll('.video-card, .ad-card');
+    const slides = [];
+    for (let i = 0; i < nodes.length; i += 1) slides.push(nodes[i]);
+    return slides;
+}
+
+function visibleSlideIndex(slides) {
+    const rootTop = videoFeed.getBoundingClientRect ? videoFeed.getBoundingClientRect().top : 0;
+    let best = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < slides.length; i += 1) {
+        const slide = slides[i];
+        const top = slide.getBoundingClientRect ? slide.getBoundingClientRect().top : 0;
+        const dist = Math.abs(top - rootTop);
+        if (dist < bestDist) {
+            best = i;
+            bestDist = dist;
+        }
+    }
+    return best;
+}
+
+function scrollFeedBy(direction) {
+    try {
+        const slides = feedSlides();
+        if (slides.length) {
+            const next = slides[visibleSlideIndex(slides) + direction];
+            if (next && next.scrollIntoView) {
+                next.scrollIntoView({ behavior: 'smooth' });
+                return;
+            }
+        }
+    } catch { /* fall through to the video card */ }
+    const card = cardAt(currentVideoIndex + direction);
+    if (card && card.scrollIntoView) card.scrollIntoView({ behavior: 'smooth' });
+}
+
 document.addEventListener('keydown', (event) => {
     // Shift+←/→ switches the site (← previous, → next, looping); plain ←/→
     // still seeks below.
@@ -2047,12 +3427,10 @@ document.addEventListener('keydown', (event) => {
     }
     if (event.key === 'ArrowDown' || event.key === 'j') {
         event.preventDefault();
-        const next = cardAt(currentVideoIndex + 1);
-        if (next) next.scrollIntoView({ behavior: 'smooth' });
+        scrollFeedBy(1);
     } else if (event.key === 'ArrowUp' || event.key === 'k') {
         event.preventDefault();
-        const prev = cardAt(currentVideoIndex - 1);
-        if (prev) prev.scrollIntoView({ behavior: 'smooth' });
+        scrollFeedBy(-1);
     } else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
         if (seekCurrentBy(event.key === 'ArrowLeft' ? -Logic.SEEK_STEP : Logic.SEEK_STEP)) event.preventDefault();
     } else if (event.key === ' ') {
@@ -2086,15 +3464,27 @@ async function init() {
         sourcesRefreshedAt = Date.now();
         playbackConfig = data.playback || playbackConfig;
         if (Logic.barSources(sources).length === 0) throw new Error('ソースがありません');
-        const saved = localStorage.getItem(STORAGE_SOURCE);
+        const opened = readOpenVideo();
+        const stored = localStorage.getItem(STORAGE_SOURCE);
+        const explicit = localStorage.getItem(STORAGE_SOURCE_EXPLICIT) === '1';
+        const migrated = Logic.migrateSavedSource(stored, explicit);
+        let saved = migrated.id;
+        // Pornhub saved only because it used to be the automatic feed.
+        if (migrated.clear) {
+            localStorage.removeItem(STORAGE_SOURCE);
+            saved = '';
+        }
         // A source the server no longer has (a removed adapter) or has
         // disabled is forgotten, so this browser opens on the default.
         if (saved && !sources.some((source) => source.id === saved && source.enabled !== false)) {
             localStorage.removeItem(STORAGE_SOURCE);
+            saved = '';
         }
         // A source hidden in config/sources.json is not offered, even if it
         // was the last one this browser used. With nothing saved: 85po.
-        selectSource(Logic.initialSource(visibleSources(), saved), false);
+        const openedSource = opened && visibleSources().find((source) => source.id === opened.source);
+        if (openedSource) selectSource(openedSource, false);
+        else selectSource(Logic.initialSource(visibleSources(), saved), false);
         renderSourceBar();
         renderPeriodBar();
         await loadVideos();
@@ -2104,4 +3494,6 @@ async function init() {
     }
 }
 
+bootAds();
+watchConnection();
 init();

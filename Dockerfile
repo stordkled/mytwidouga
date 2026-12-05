@@ -12,6 +12,10 @@ RUN npm ci --omit=dev && npm cache clean --force
 
 COPY . .
 
+# Contact submissions are appended under /app/data. A named volume keeps the
+# directory, including this ownership, when the container root is read-only.
+RUN mkdir -p /app/data && chown node:node /app/data
+
 EXPOSE 3000
 
 USER node

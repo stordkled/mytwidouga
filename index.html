@@ -3,6 +3,17 @@
 
 <head>
   <meta charset="UTF-8" />
+  <meta name="6a97888e-site-verification" content="219cc01e9737172a570d4f1197a8f818">
+  <meta name="juicyads-site-verification" content="be7dd67d0cb72775930e8af5f7e5462f">
+  <meta http-equiv="Delegate-CH" content="sec-ch-ua https://s.pemsrv.com; sec-ch-ua-mobile https://s.pemsrv.com; sec-ch-ua-arch https://s.pemsrv.com; sec-ch-ua-model https://s.pemsrv.com; sec-ch-ua-platform https://s.pemsrv.com; sec-ch-ua-platform-version https://s.pemsrv.com; sec-ch-ua-bitness https://s.pemsrv.com; sec-ch-ua-full-version-list https://s.pemsrv.com; sec-ch-ua-full-version https://s.pemsrv.com">
+  <!-- Google tag (gtag.js) -->
+  <script async src="https://www.googletagmanager.com/gtag/js?id=G-11RVCML8E3"></script>
+  <script>
+    window.dataLayer = window.dataLayer || [];
+    function gtag(){dataLayer.push(arguments);}
+    gtag('js', new Date());
+    gtag('config', 'G-11RVCML8E3');
+  </script>
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, user-scalable=no" />
   <meta name="theme-color" content="#000000" />
   <meta name="referrer" content="no-referrer" />
@@ -52,12 +63,22 @@
     href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=Noto+Sans+JP:wght@400;500;700;900&display=swap"
     rel="stylesheet">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.1/css/all.min.css">
-  <link rel="stylesheet" href="/src/style.css?v=12" />
+  <link rel="stylesheet" href="/src/style.css?v=19" />
 </head>
 
 <body>
   <div id="app">
-    <header class="source-bar" id="sourceBar" aria-label="サイト"></header>
+    <header class="source-bar" id="sourceBar" aria-label="サイト">
+      <details class="legal-menu">
+        <summary class="legal-menu-toggle" aria-label="Legal and contact">
+          <i class="fas fa-circle-info" aria-hidden="true"></i>
+        </summary>
+        <nav class="site-footer" aria-label="Policies">
+          <a href="/legal">Legal</a>
+          <a href="/contact">Contact</a>
+        </nav>
+      </details>
+    </header>
     <div class="period-note hidden" id="periodNote"></div>
     <div class="loading-screen" id="loadingScreen">
       <div class="loading-spinner">
@@ -78,9 +99,10 @@
     </main>
   </noscript>
   <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.20/dist/hls.min.js"></script>
-  <script src="/src/feed-logic.js?v=18"></script>
-  <script src="/src/direct-prebuffer.js?v=1"></script>
-  <script src="/src/main.js?v=19"></script>
+  <script src="/src/feed-logic.js?v=27"></script>
+  <script src="/src/direct-prebuffer.js?v=15"></script>
+  <script src="/src/ads.js?v=7"></script>
+  <script src="/src/main.js?v=44"></script>
   <script>
     if ('serviceWorker' in navigator) {
       window.addEventListener('load', () => {

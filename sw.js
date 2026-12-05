@@ -1,10 +1,11 @@
-const CACHE_NAME = 'twivideo-shorts-v16';
+const CACHE_NAME = 'twivideo-shorts-v43';
 const STATIC_ASSETS = [
     '/',
     '/index.html',
     '/src/style.css',
     '/src/feed-logic.js',
     '/src/direct-prebuffer.js',
+    '/src/ads.js',
     '/src/main.js',
     '/manifest.webmanifest',
     'https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=Noto+Sans+JP:wght@400;500;700;900&display=swap',
@@ -92,8 +93,9 @@ self.addEventListener('fetch', (event) => {
     // Leave API and media relays to the browser. Piping a <video> Range
     // request through the worker makes Chrome re-download the rest of a
     // progressive file on every reconnect, which locks the renderer.
-    if (url.origin === self.location.origin
-        && (url.pathname.startsWith('/api/') || url.pathname.startsWith('/proxy/'))) {
+    // The relay can be on a separate media host (MEDIA_ORIGIN); leave it too.
+    if (url.pathname.startsWith('/proxy/')
+        || (url.origin === self.location.origin && url.pathname.startsWith('/api/'))) {
         return;
     }
 
