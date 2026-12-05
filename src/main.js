@@ -578,6 +578,20 @@ function refreshPopunderTriggers() {
     });
 }
 
+function readOpenVideo() {
+    const node = document.getElementById('shorts-open');
+    if (!node) return null;
+    try {
+        const data = JSON.parse(node.textContent || '');
+        if (!data || !data.source || data.id == null || !data.video || data.video.id == null) return null;
+        return data;
+    } catch {
+        return null;
+    }
+}
+
+let openVideo = readOpenVideo();
+
 function noteVideoTap() {
     if (!adsRuntime || typeof adsRuntime.onVideoTap !== 'function') return;
     try {
@@ -3167,7 +3181,9 @@ function setupEventListeners(cards) {
         button.addEventListener('click', async (event) => {
             event.stopPropagation();
             const video = videos[indexOf(button)];
-            const url = (video && (video.externalUrl || video.pageUrl)) || location.href;
+            const url = video && video.id != null
+                ? `${location.origin}/v/${encodeURIComponent(sourceOf(video))}/${encodeURIComponent(video.id)}`
+                : location.href;
             if (navigator.share) {
                 try { await navigator.share({ title: sourceInfo(sourceOf(video)).name, url }); } catch { /* dismissed */ }
             } else {
@@ -3300,6 +3316,11 @@ async function loadVideos(options = {}) {
         rankingPage = 1;
         rankingHasMore = Boolean(data.hasMore);
         videos = Logic.orderFeed(rankingVideos, feedOrder);
+        if (openVideo && openVideo.source === source.id) {
+            const lead = { ...openVideo.video, _sourceId: source.id };
+            videos = [lead, ...videos.filter((item) => String(item.id) !== String(lead.id))];
+            openVideo = null;
+        }
         setFallbackNote(Logic.joinNotes(switchNote, data.fallback ? data.fallbackReason : '', data.notice));
         if (videos.length === 0) {
             showMessage('動画が見つかりませんでした', 'しばらくしてからもう一度お試しください', retryCurrent);
@@ -3443,6 +3464,7 @@ async function init() {
         sourcesRefreshedAt = Date.now();
         playbackConfig = data.playback || playbackConfig;
         if (Logic.barSources(sources).length === 0) throw new Error('ソースがありません');
+        const opened = readOpenVideo();
         const stored = localStorage.getItem(STORAGE_SOURCE);
         const explicit = localStorage.getItem(STORAGE_SOURCE_EXPLICIT) === '1';
         const migrated = Logic.migrateSavedSource(stored, explicit);
@@ -3460,7 +3482,9 @@ async function init() {
         }
         // A source hidden in config/sources.json is not offered, even if it
         // was the last one this browser used. With nothing saved: 85po.
-        selectSource(Logic.initialSource(visibleSources(), saved), false);
+        const openedSource = opened && visibleSources().find((source) => source.id === opened.source);
+        if (openedSource) selectSource(openedSource, false);
+        else selectSource(Logic.initialSource(visibleSources(), saved), false);
         renderSourceBar();
         renderPeriodBar();
         await loadVideos();

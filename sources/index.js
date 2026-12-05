@@ -534,6 +534,12 @@ async function resolvePlayback(sourceId, videoId, options = {}) {
     }
 }
 
+async function describeVideo(sourceId, videoId) {
+    const adapter = byId.get(sourceId);
+    if (!adapter || typeof adapter.describeVideo !== 'function' || !mirrors.enabledFor(adapter.id)) return null;
+    return adapter.describeVideo(String(videoId || ''));
+}
+
 async function lookupExternal(sourceId, videoId) {
     const adapter = byId.get(sourceId);
     if (!adapter || !adapter.lookupExternal) {
@@ -563,6 +569,7 @@ module.exports = {
     PAGE_CACHE_MAX,
     resetRankingCache,
     resolvePlayback,
+    describeVideo,
     lookupExternal,
     rankingCacheKey,
     noteSourceResult,

@@ -1,4 +1,4 @@
-const { loadHtml, cleanText, absUrl } = require('../lib/html');
+const { loadHtml, cleanText, absUrl, openGraph } = require('../lib/html');
 const { UA, getText, responseFailure } = require('../lib/http');
 const { withMirror, activeBase, embedTemplateFor, fillTemplate } = require('../lib/mirrors');
 const { normalizePage } = require('../lib/video');
@@ -478,6 +478,51 @@ async function fetchRanking(periodId, options = {}) {
     return result;
 }
 
+function shareCard(html, id, pageUrl, referer) {
+    const text = String(html || '');
+    if (!text.includes(id)) return null;
+    const head = text.slice(0, 6000);
+    if (/video (?:has been |was )?removed|no longer available|this content is unavailable|page not found/i.test(head)) {
+        return null;
+    }
+    const meta = openGraph(text);
+    const title = cleanText(meta.title).replace(/\s+[-|]\s+Pornhub(?:\.com)?\s*$/i, '');
+    if (!title) return null;
+    return {
+        id: String(id),
+        title,
+        thumbUrl: meta.image || '',
+        pageUrl,
+        externalUrl: pageUrl,
+        playback: { kind: 'resolve', referer },
+    };
+}
+
+async function describeVideo(id) {
+    if (!/^[a-zA-Z0-9]{1,80}$/.test(String(id || ''))) return null;
+    try {
+        const { result } = await withMirror('pornhub', DEFAULT_BASES, async (base) => {
+            const pageUrl = `${base}/view_video.php?viewkey=${encodeURIComponent(id)}`;
+            const response = await getText(pageUrl, {
+                timeout: 12000,
+                headers: PAGE_HEADERS,
+                referer: `${base}/`,
+            });
+            const failure = responseFailure(response);
+            if (failure) throw new Error(failure);
+            const card = shareCard(response.text, id, pageUrl, `${base}/`);
+            if (!card) throw new Error('not a video');
+            return card;
+        });
+        return result;
+    } catch (err) {
+        if (/not a video|HTTP 404/.test(err && err.message) && !/block page|HTTP 5|timed out|timeout/i.test(err.message)) {
+            return null;
+        }
+        throw err;
+    }
+}
+
 async function resolvePlayback(id) {
     if (!/^[a-zA-Z0-9]+$/.test(id)) throw new Error('Invalid Pornhub video id');
     const embedUrl = getEmbedUrl({ id });
@@ -520,6 +565,8 @@ module.exports = {
     timeoutMs: 60000,
     paged: true,
     fetchRanking,
+    describeVideo,
+    shareCard,
     resolvePlayback,
     resolveEmbedPlayback,
     getEmbedUrl,

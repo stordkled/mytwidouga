@@ -1,4 +1,4 @@
-const { loadHtml, cleanText, absUrl } = require('../lib/html');
+const { loadHtml, cleanText, absUrl, openGraph } = require('../lib/html');
 const { getText, responseFailure } = require('../lib/http');
 const { withMirror, activeBase, embedTemplateFor, fillTemplate } = require('../lib/mirrors');
 const { normalizePage } = require('../lib/video');
@@ -134,6 +134,49 @@ async function fetchRanking(periodId, options = {}) {
     return result;
 }
 
+function shareCard(html, id, pageUrl, referer) {
+    const text = String(html || '');
+    const meta = openGraph(text);
+    const needle = `/v/${id}.html`;
+    if (!text.includes(needle) && !String(meta.url || '').includes(needle)) return null;
+    const head = text.slice(0, 6000);
+    if (/ページが見つかりません|動画が存在しません|video has been removed/i.test(head)) return null;
+    const title = cleanText(meta.title).replace(/\s+[-|]\s+85po.*$/i, '');
+    if (!title) return null;
+    return {
+        id: String(id),
+        title,
+        thumbUrl: meta.image || '',
+        pageUrl,
+        externalUrl: pageUrl,
+        playback: { kind: 'resolve', referer },
+    };
+}
+
+async function describeVideo(id) {
+    if (!/^\d{1,80}$/.test(String(id || ''))) return null;
+    try {
+        const { result } = await withMirror('85po', DEFAULT_BASES, async (base) => {
+            const pageUrl = `${base}/ja/v/${id}.html`;
+            const response = await getText(pageUrl, {
+                timeout: 12000,
+                referer: `${base}/ja/most-popular/`,
+            });
+            const failure = responseFailure(response);
+            if (failure) throw new Error(failure);
+            const card = shareCard(response.text, id, pageUrl, pageUrl);
+            if (!card) throw new Error('not a video');
+            return card;
+        });
+        return result;
+    } catch (err) {
+        if (/not a video|HTTP 404/.test(err && err.message) && !/block page|HTTP 5|timed out|timeout/i.test(err.message)) {
+            return null;
+        }
+        throw err;
+    }
+}
+
 async function resolvePlayback(id) {
     if (!/^\d+$/.test(id)) throw new Error('Invalid 85po video id');
     const { base, result } = await withMirror('85po', DEFAULT_BASES, async (base) => {
@@ -166,6 +209,8 @@ module.exports = {
     paged: true,
     loops: true,
     fetchRanking,
+    describeVideo,
+    shareCard,
     resolvePlayback,
     getEmbedUrl,
     parseListing,
