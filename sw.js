@@ -1,4 +1,4 @@
-const CACHE_NAME = 'twivideo-shorts-v43';
+const CACHE_NAME = 'twivideo-shorts-v44';
 const STATIC_ASSETS = [
     '/',
     '/index.html',

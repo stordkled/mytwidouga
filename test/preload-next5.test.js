@@ -679,6 +679,115 @@ test('a server that ignores Range (200) is skipped: no blob, element left to the
     assert.equal(h.calls.length, 5, 'not retried');
 });
 
+function mp4Box(type, payload = new Uint8Array(0)) {
+    const size = 8 + payload.byteLength;
+    const out = new Uint8Array(size);
+    out[0] = (size >>> 24) & 255;
+    out[1] = (size >>> 16) & 255;
+    out[2] = (size >>> 8) & 255;
+    out[3] = size & 255;
+    for (let i = 0; i < 4; i += 1) out[4 + i] = type.charCodeAt(i);
+    out.set(payload, 8);
+    return out;
+}
+
+function joinBytes(...parts) {
+    const out = new Uint8Array(parts.reduce((sum, part) => sum + part.byteLength, 0));
+    let at = 0;
+    for (const part of parts) {
+        out.set(part, at);
+        at += part.byteLength;
+    }
+    return out;
+}
+
+function mdatHead(size) {
+    const out = new Uint8Array(8);
+    out[0] = (size >>> 24) & 255;
+    out[1] = (size >>> 16) & 255;
+    out[2] = (size >>> 8) & 255;
+    out[3] = size & 255;
+    out.set([0x6d, 0x64, 0x61, 0x74], 4);
+    return out;
+}
+
+function moovAtEndHead() {
+    return joinBytes(
+        mp4Box('ftyp', Uint8Array.of(0x69, 0x73, 0x6f, 0x6d, 0, 0, 2, 0)),
+        mp4Box('free'),
+        mdatHead(109226253),
+    );
+}
+
+test('a head with mdat before moov is not preloaded, and the rest of the file is never asked for', async () => {
+    const head = moovAtEndHead();
+    const calls = [];
+    const media = fakeMedia();
+    const session = Pre.createSession({
+        fetch: (url, init = {}) => {
+            calls.push(init.headers && init.headers.Range);
+            const range = (init.headers && init.headers.Range) || '';
+            if (!/^bytes=0-/.test(range)) {
+                return Promise.resolve(new Response(new Uint8Array(1_000_000), {
+                    status: 206,
+                    headers: { 'content-range': 'bytes 65536-1065535/109704686', 'content-type': 'video/mp4' },
+                }));
+            }
+            return Promise.resolve(new Response(head, {
+                status: 206,
+                headers: { 'content-range': `bytes 0-${head.byteLength - 1}/109704686`, 'content-type': 'video/mp4' },
+            }));
+        },
+        createObjectURL: () => 'blob:x',
+        revokeObjectURL: () => {},
+    });
+    const describe = async () => ({
+        url: 'https://ev.phncdn.com/v.mp4',
+        fetchUrl: 'https://media.twishorts.stream/proxy/media?source=pornhub&url=https%3A%2F%2Fev.phncdn.com%2Fv.mp4',
+        kind: 'file',
+        relaySlot: true,
+        durationSec: 600,
+        startSec: 5,
+        eligible: true,
+    });
+    const run = () => session.sync({
+        decision: { capSeconds: 10, concurrency: 2, actions: [{ index: 1, action: 'cap' }] },
+        currentIndex: 0,
+        describe,
+        mediaAt: () => media,
+        onSlot: () => {},
+    });
+    await run();
+    assert.equal(session.get(1).failed, true);
+    assert.equal(session.get(1).blobUrl, null);
+    assert.equal(media.src, '');
+    assert.equal(calls.length, 1);
+    assert.match(calls[0], /^bytes=0-/);
+    await run();
+    assert.equal(calls.length, 1, 'the same unplayable head is not fetched again');
+});
+
+test('a failed preload is not fetched again after its slot is dropped, until backoff expires', async () => {
+    let now = 0;
+    const h = harness({ fetchMode: 'cors', timers: { now: () => now } });
+    await h.sync(decide(0), 0);
+    const first = h.calls.length;
+    assert.ok(first > 0);
+    assert.equal(h.session.get(1).failed, true);
+    await h.sync(decide(20), 20);
+    for (let i = 1; i <= 5; i += 1) assert.equal(h.session.get(i), null, `slot ${i} left the window`);
+    const afterSwipe = h.calls.length;
+    assert.ok(afterSwipe > first, 'new cards ahead of 20 are fetched once');
+    await h.sync(decide(0), 0);
+    assert.equal(h.calls.length, afterSwipe, 'still inside the backoff');
+    now = Pre.FAIL_BACKOFF_MS[0];
+    await h.sync(decide(0), 0);
+    assert.ok(h.calls.length > first, 'one retry after the backoff');
+    const mid = h.calls.length;
+    await h.sync(decide(0), 0);
+    assert.equal(h.calls.length, mid, 'a second failure is not retried in a loop');
+});
+
 test('a stale /api/resolve lookup is aborted and frees its preload place', async () => {
     const lookups = [];
     let hang = true;

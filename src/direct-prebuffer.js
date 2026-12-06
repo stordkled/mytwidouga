@@ -73,7 +73,10 @@
  *   can be a short rebuffer at the handoff. The other cards stay capped.
  * - A prefix only decodes when the MP4 is faststart (moov before mdat).
  *   KVS get_file MP4s usually are. If the blob errors, the card drops it
- *   and the normal ladder plays the full URL.
+ *   and the normal ladder plays the full URL. After the first part (the
+ *   64 KB relay head, or the first capped read) a prefix whose boxes
+ *   show mdat before moov is skipped: no continuation, no blob, and the
+ *   URL is remembered so a later sync does not fetch it again.
  * - The video that is already playing the full URL is only asked to stop
  *   via preload="none" once ~10s is buffered, until the 3s dwell. WebKit
  *   usually honors that. Chrome often keeps the request it already started;
@@ -178,6 +181,50 @@
         return Number(total) > 0 && Number(length) >= Number(total);
     }
 
+    // A capped prefix can start playback only when the MP4 index (moov)
+    // is inside it. If the first complete boxes show an mdat that runs
+    // past the bytes we have, and no moov has appeared yet, the index
+    // sits after the media data (the usual Pornhub layout). A blob of
+    // this prefix cannot be decoded, so the rest of the byte budget is
+    // not worth fetching. true: playable, false: skip, null: unknown
+    // (keep the existing path).
+    function mp4PrefixDecodable(bytes) {
+        if (!bytes || bytes.byteLength < 8) return null;
+        const view = bytes instanceof Uint8Array
+            ? bytes
+            : new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+        const u32 = (at) => (
+            (view[at] << 24) | (view[at + 1] << 16) | (view[at + 2] << 8) | view[at + 3]
+        ) >>> 0;
+        const typeAt = (at) => String.fromCharCode(view[at], view[at + 1], view[at + 2], view[at + 3]);
+        let offset = 0;
+        let seenMoov = false;
+        while (offset + 8 <= view.byteLength) {
+            const size32 = u32(offset);
+            const type = typeAt(offset + 4);
+            let header = 8;
+            let size = size32;
+            if (size32 === 1) {
+                if (offset + 16 > view.byteLength) return seenMoov ? true : null;
+                const high = u32(offset + 8);
+                const low = u32(offset + 12);
+                size = high > 0x1fffff ? Number.MAX_SAFE_INTEGER : (high * 0x100000000) + low;
+                header = 16;
+            } else if (size32 === 0) {
+                if (type === 'moov') return true;
+                if (type === 'mdat' && !seenMoov) return false;
+                break;
+            }
+            if (!(size >= header)) return null;
+            if (type === 'moov') seenMoov = true;
+            if (type === 'mdat' && !seenMoov && offset + size > view.byteLength) return false;
+            if (seenMoov) return true;
+            offset += size;
+        }
+        return seenMoov ? true : null;
+    }
+
+
     async function discardBody(response) {
         if (response && response.body && typeof response.body.cancel === 'function') {
             try { await response.body.cancel(); } catch { /* ignore */ }
@@ -192,6 +239,10 @@
     const PRELOAD_HEADER = 'X-Preload';
     const RELAY_MEDIA = /\/proxy\/media\?/;
     const BUSY_STATUSES = [429, 503];
+    // After a permanent preload failure, wait this long before one retry
+    // of the same URL (then the later value). Not used for a busy server.
+    const FAIL_BACKOFF_MS = [60 * 1000, 5 * 60 * 1000];
+    const FAIL_MEMORY_MAX = 200;
 
     // A response the browser will not keep (Cache-Control: no-store). The
     // player would download it again, so warming it only wastes bytes.
@@ -708,6 +759,39 @@
         let generation = 0;
         let primedIndex = null;
 
+        // URLs whose last preload failed (no Range, CORS, or a prefix
+        // that cannot start playback). drop() forgets the slot, but the
+        // same item must not be asked again on every sync. After the
+        // backoff a single retry is allowed; a second failure waits longer.
+        const failedUrls = new Map();
+        const nowFn = deps && typeof deps.now === 'function' ? deps.now : () => Date.now();
+
+        function rememberFailure(url) {
+            if (!url) return;
+            if (failedUrls.size >= FAIL_MEMORY_MAX && !failedUrls.has(url)) {
+                failedUrls.delete(failedUrls.keys().next().value);
+            }
+            const prev = failedUrls.get(url);
+            const tries = prev ? prev.tries : 0;
+            const delay = FAIL_BACKOFF_MS[Math.min(tries, FAIL_BACKOFF_MS.length - 1)];
+            failedUrls.set(url, { until: nowFn() + delay, tries: tries + 1 });
+        }
+
+        function rememberFailureOf(info) {
+            rememberFailure(info && info.url);
+            if (info && info.fetchUrl && info.fetchUrl !== info.url) rememberFailure(info.fetchUrl);
+        }
+
+        function stillFailed(url) {
+            const rec = url && failedUrls.get(url);
+            return Boolean(rec && nowFn() < rec.until);
+        }
+
+        function infoStillFailed(info) {
+            return stillFailed(info && info.url) || stillFailed(info && info.fetchUrl);
+        }
+
+
         function stampOf(index) {
             return epoch.get(index) || 0;
         }
@@ -931,6 +1015,9 @@
                 // relayRest stops at the file end (Content-Range total) and
                 // asks for nothing past the budget.
                 const got = bytes && bytes !== CAP_BUSY ? bytes.byteLength : 0;
+                // moov sits after mdat: the head (and any longer prefix
+                // we could still ask for) cannot start playback.
+                if (got > 0 && mp4PrefixDecodable(bytes) === false) return false;
                 if (got > 0 && (relayRefine || got < budget) && alive()) {
                     bytes = await relayRest(fetchUrl, bytes, budgetFor, signal, slot, alive);
                 }
@@ -1562,6 +1649,12 @@
                         return;
                     }
                 }
+                // The slot may have been dropped (the card left the window).
+                // The URL is still the same unplayable or unreadable file.
+                if (infoStillFailed(info)) {
+                    finish(null);
+                    return;
+                }
                 if (existing) {
                     // A metadata slot (2g -> 4g) leaves its URL on the
                     // element; clear it so the new prefix can attach.
@@ -1610,6 +1703,7 @@
                 if (!ok) {
                     slot.failed = true;
                     slot.controller = null;
+                    rememberFailureOf(info);
                     finish(null);
                     return;
                 }
@@ -1631,6 +1725,8 @@
         reusableFromCache,
         capFetch,
         holdsWholeFile,
+        mp4PrefixDecodable,
+        FAIL_BACKOFF_MS,
         probeContentLength,
         probeRange,
         warmHls,
