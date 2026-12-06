@@ -1,9 +1,9 @@
 {
-  "cacheName": "twivideo-shorts-v41",
+  "cacheName": "twivideo-shorts-v44",
   "assets": {
     "/src/ads.js": {
-      "version": "6",
-      "sha256": "399164a3ea12da5f418a2836ff3819cec18d0bd8c948808f45af5a9e4e410ce5"
+      "version": "7",
+      "sha256": "6851c8497697870d857b1d85d024248867c66fcce93dea95b41db82b479d7ffb"
     },
     "/src/direct-prebuffer.js": {
       "version": "16",
@@ -18,8 +18,8 @@
       "sha256": "e7b94f66c3016598622f89c26417a8738449a30194e981fc99bea62514c7e83b"
     },
     "/src/main.js": {
-      "version": "41",
-      "sha256": "528fb16ff066e6e747526ef5826b3ae0bb4f258f4e9e0557bdf2c38d70cec6d6"
+      "version": "44",
+      "sha256": "25adeabf7d59da321f7ca9608d559da3f675290b61f550b04637728db7b7b32b"
     },
     "/src/style.css": {
       "version": "19",

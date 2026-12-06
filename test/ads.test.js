@@ -198,7 +198,7 @@ describe('ads config', () => {
         assert.equal(Ads.mergeConfig(file, { ADS_ENABLED: 'no' }).enabled, false);
         assert.equal(Ads.mergeConfig({ enabled: false, sourceNetworks: { default: 'exoclick' }, networks: file.networks }, { ADS_ENABLED: '1' }).enabled, true);
         assert.equal(Ads.loadConfig({ env: {}, file: path.join(ROOT, 'config', 'missing-ads.json') }).enabled, false);
-        assert.equal(Ads.loadConfig({ env: {} }).networks.exoclick.slots.popunder.zoneId, '6117216');
+        assert.equal(Ads.loadConfig({ env: {} }).networks.exoclick.slots.popunder.zoneId, '6120276');
         assert.equal(Ads.loadConfig({ env: { ADS_ZONE_EXOCLICK_POPUNDER: '77' } }).networks.exoclick.slots.popunder.zoneId, '77');
     });
 
@@ -239,6 +239,9 @@ describe('ads placement', () => {
         assert.equal(Ads.adFollowsVideo(5, 6), true);
         assert.equal(Ads.adFollowsVideo(4, 6), false);
         assert.equal(Ads.adFollowsVideo(11, 6), true);
+        assert.equal(Ads.loadConfig({ env: {} }).every, 3);
+        const tighter = Ads.interleave(12, 3);
+        assert.deepEqual(tighter.filter((item) => item.type === 'ad').map((item) => item.after), [2, 5, 8, 11]);
     });
 
     test('an ad slide suspends the current video and scrolling back resumes it', () => {
@@ -259,17 +262,25 @@ describe('ads placement', () => {
         const po = Ads.planFor(config, '85po');
         assert.equal(po.enabled, true);
         assert.equal(po.networkId, 'juicyads');
-        assert.equal(po.slots.popunder, null);
-        assert.equal(po.slots.desktop, null);
+        assert.equal(po.slots.popunder.format, 'juicyads-popunder');
+        assert.match(po.slots.popunder.scriptSrc, /js\.juicyads\.com\/jp\.php/);
+        assert.doesNotMatch(Ads.renderSlot(po.slots.popunder), /magsrv|pemsrv|6117210/);
+        assert.equal(po.slots.desktop.zoneId, '1136712');
+        assert.equal(po.slots.desktop.width, 728);
+        assert.equal(po.slots.desktop.height, 90);
         assert.equal(po.slots.infeed.zoneId, '1135925');
         assert.equal(po.slots.mobile.zoneId, '1135926');
         assert.equal(Ads.chromeSlot(po, true).zoneId, '1135926');
-        assert.equal(Ads.chromeSlot(po, false), null);
-        const juicy = `${Ads.renderSlot(po.slots.infeed)}\n${Ads.renderSlot(po.slots.mobile)}`;
+        assert.equal(Ads.chromeSlot(po, false).zoneId, '1136712');
+        assert.equal(Ads.chromeSlot(po, false).width, 728);
+        assert.equal(Ads.chromeSlot(po, false).height, 90);
+        const juicy = `${Ads.renderSlot(po.slots.infeed)}\n${Ads.renderSlot(po.slots.desktop)}\n${Ads.renderSlot(po.slots.mobile)}`;
         assert.match(juicy, /type="text\/javascript" data-cfasync="false" async src="https:\/\/poweredby\.jads\.co\/js\/jads\.js"/);
         assert.match(juicy, /<ins id="1135925" data-width="300" data-height="250"><\/ins>/);
+        assert.match(juicy, /<ins id="1136712" data-width="728" data-height="90"><\/ins>/);
         assert.match(juicy, /<ins id="1135926" data-width="300" data-height="100"><\/ins>/);
         assert.match(juicy, /\(adsbyjuicy = window\.adsbyjuicy \|\| \[\]\)\.push\(\{'adzone':1135925\}\)/);
+        assert.match(juicy, /\(adsbyjuicy = window\.adsbyjuicy \|\| \[\]\)\.push\(\{'adzone':1136712\}\)/);
         assert.match(juicy, /\(adsbyjuicy = window\.adsbyjuicy \|\| \[\]\)\.push\(\{'adzone':1135926\}\)/);
         assert.doesNotMatch(juicy, /magsrv|pemsrv|6117210|6117212|6117214|6117216/);
 
@@ -281,7 +292,7 @@ describe('ads placement', () => {
         assert.equal(ph.slots.infeed.zoneId, '6117210');
         assert.equal(ph.slots.desktop.zoneId, '6117212');
         assert.equal(ph.slots.mobile.zoneId, '6117214');
-        assert.equal(ph.slots.popunder.zoneId, '6117216');
+        assert.equal(ph.slots.popunder.zoneId, '6120276');
         assert.equal(Ads.chromeSlot(ph, true).zoneId, '6117214');
         assert.equal(Ads.chromeSlot(ph, false).zoneId, '6117212');
         const exo = [ph.slots.infeed, ph.slots.desktop, ph.slots.mobile, ph.slots.popunder].map((slot) => Ads.renderSlot(slot)).join('\n');
@@ -290,25 +301,32 @@ describe('ads placement', () => {
         assert.match(exo, /<ins class="eas6a97888e2" data-zoneid="6117212"><\/ins>/);
         assert.match(exo, /<ins class="eas6a97888e10" data-zoneid="6117214"><\/ins>/);
         assert.match(exo, /\(AdProvider = window\.AdProvider \|\| \[\]\)\.push\(\{"serve": \{\}\}\)/);
-        assert.match(exo, /var ad_idzone = "6117216"/);
-        assert.match(exo, /ad_popup_fallback = false/);
-        assert.match(exo, /ad_popup_force = false/);
-        assert.match(exo, /ad_chrome_enabled = true/);
-        assert.match(exo, /ad_new_tab = false/);
-        assert.match(exo, /ad_frequency_period = 1440/);
-        assert.match(exo, /ad_frequency_count = 1/);
-        assert.match(exo, /ad_trigger_method = 3/);
-        assert.match(exo, /ad_trigger_delay = 0/);
-        assert.match(exo, /ad_capping_enabled = true/);
+        assert.match(exo, /"ads_host":"a\.pemsrv\.com"/);
+        assert.match(exo, /"syndication_host":"s\.pemsrv\.com"/);
+        assert.match(exo, /"idzone":6120276/);
+        assert.match(exo, /"popup_fallback":false/);
+        assert.match(exo, /"popup_force":false/);
+        assert.match(exo, /"chrome_enabled":true/);
+        assert.match(exo, /"new_tab":false/);
+        assert.match(exo, /"frequency_period":10/);
+        assert.match(exo, /"frequency_count":1/);
+        assert.match(exo, /"trigger_method":2/);
+        assert.match(exo, /"trigger_class":"js-popunder-trigger"/);
+        assert.match(exo, /"trigger_delay":0/);
+        assert.match(exo, /"capping_enabled":true/);
+        assert.match(exo, /"tcf_enabled":true/);
+        assert.match(exo, /"only_inline":false/);
+        assert.match(exo, /"agego_cross_site_enabled":true/);
+        assert.doesNotMatch(exo, /"trigger_method":3/);
         assert.match(exo, /<script async type="application\/javascript" src="https:\/\/a\.pemsrv\.com\/popunder1000\.js"><\/script>/);
-        assert.doesNotMatch(exo, /jads\.co|1135925|1135926/);
+        assert.doesNotMatch(exo, /jads\.co|1135925|1135926|1136712/);
 
         const forced = Ads.mergeConfig(fileConfig(), { ADS_SOURCE_85PO: 'exoclick' });
         assert.equal(Ads.planFor(forced, '85po').networkId, 'exoclick');
     });
 
     test('popunder is shown at most once per 24 hours', () => {
-        const slot = { zoneId: '6117216' };
+        const slot = { zoneId: '6120276' };
         assert.equal(Ads.popunderDecision({ slot, times: [], now: NOW, periodMs: DAY, maxCount: 1 }).show, true);
         assert.equal(Ads.popunderDecision({ slot, times: [NOW - 60 * 60 * 1000], now: NOW, periodMs: DAY, maxCount: 1 }).show, false);
         assert.equal(Ads.popunderDecision({ slot, times: [NOW - DAY + 1], now: NOW, periodMs: DAY, maxCount: 1 }).show, false);
@@ -334,7 +352,49 @@ describe('ads placement', () => {
             periodMs: DAY,
             maxCount: 1,
         }).show, true);
-        assert.equal(Ads.loadConfig({ env: {} }).popunder.periodMs, DAY);
+        assert.equal(Ads.loadConfig({ env: {} }).popunder.periodMs, 10 * 60 * 1000);
+    });
+
+    test('one video tap opens only the current network and starts the shared 10-minute cap', () => {
+        const config = Ads.loadConfig({ env: {} });
+        const ten = 10 * 60 * 1000;
+        const local = memoryStorage();
+        const exoDoc = fakeDocument();
+        const exo = runtimeFor(config, exoDoc, { localStorage: local, now: () => NOW });
+        exo.setSource('pornhub');
+        assert.equal(exo.popunderTriggerEnabled(), true);
+        assert.match(scriptSrcs(exoDoc).join(' '), /a\.pemsrv\.com\/popunder1000\.js/);
+        assert.doesNotMatch(scriptSrcs(exoDoc).join(' '), /juicyads\.com\/jp\.php/);
+        assert.equal(exo.onVideoTap(), true);
+        assert.equal(exo.popunderTriggerEnabled(), false);
+        assert.equal(exo.onVideoTap(), false);
+
+        const juicyDoc = fakeDocument();
+        const juicy = runtimeFor(config, juicyDoc, { localStorage: local, now: () => NOW + 1000 });
+        juicy.setSource('85po');
+        assert.equal(juicy.popunderTriggerEnabled(), false);
+        assert.equal(juicyDoc.querySelector('[data-ad-popunder]'), null);
+        assert.equal(juicy.onVideoTap(), false);
+        assert.doesNotMatch(scriptSrcs(juicyDoc).join(' '), /juicyads\.com|pemsrv/);
+
+        const fresh = memoryStorage();
+        const poDoc = fakeDocument();
+        const po = runtimeFor(config, poDoc, { localStorage: fresh, now: () => NOW });
+        po.setSource('85po');
+        assert.doesNotMatch(scriptSrcs(poDoc).join(' '), /jp\.php/);
+        assert.equal(po.onVideoTap(), true);
+        assert.match(scriptSrcs(poDoc).join(' '), /js\.juicyads\.com\/jp\.php\?c=4474z213p244u4r2p2f4x27484/);
+        assert.doesNotMatch(scriptSrcs(poDoc).join(' '), /pemsrv/);
+        const switched = fakeDocument();
+        const back = runtimeFor(config, switched, { localStorage: fresh, now: () => NOW + 1000 });
+        back.setSource('pornhub');
+        assert.equal(back.popunderTriggerEnabled(), false);
+        assert.equal(switched.querySelector('[data-ad-popunder]'), null);
+
+        const opened = fakeDocument();
+        const later = runtimeFor(config, opened, { localStorage: fresh, now: () => NOW + ten });
+        later.setSource('pornhub');
+        assert.equal(later.popunderTriggerEnabled(), true);
     });
 
     test('closing the sticky banner hides it for the rest of the session', () => {
@@ -365,6 +425,18 @@ describe('ads placement', () => {
         assert.equal(fallback.visible(), true);
         fallback.dismiss();
         assert.equal(fallback.visible(), false);
+    });
+
+    test('85po desktop sticky is the 728x90 JuicyAds banner', () => {
+        const config = Ads.loadConfig({ env: {} });
+        const doc = fakeDocument();
+        const runtime = runtimeFor(config, doc, { mobile: false });
+        runtime.setSource('85po');
+        const sticky = doc.querySelector('.ad-sticky');
+        assert.ok(sticky);
+        assert.equal(sticky.getAttribute('data-ad-zone'), '1136712');
+        assert.equal(sticky.getAttribute('data-ad-slot'), 'desktop');
+        assert.doesNotMatch(scriptSrcs(doc).join(' '), /magsrv|pemsrv/);
     });
 
     test('runtime: 85po never mounts ExoClick, and a closed banner stays down', () => {
@@ -399,7 +471,9 @@ describe('ads placement', () => {
         runtime.setSource('pornhub');
         assert.equal(doc.querySelector('.ad-sticky').getAttribute('data-ad-zone'), '6117214');
         const pop = doc.querySelector('[data-ad-popunder]');
-        assert.match(pop.text, /ad_idzone = "6117216"/);
+        assert.match(pop.text, /"idzone":6120276/);
+        assert.match(pop.text, /"trigger_method":2/);
+        assert.match(pop.text, /"trigger_class":"js-popunder-trigger"/);
         assert.match(scriptSrcs(doc).join(' '), /pemsrv\.com\/popunder1000\.js/);
         runtime.sync();
         assert.equal(doc.querySelectorAll('[data-ad-popunder]').length, 2);
@@ -422,6 +496,7 @@ describe('ads placement', () => {
             mobile: true,
             now: () => NOW + 1000,
         });
+        runtime.onVideoTap();
         again.setSource('pornhub');
         assert.equal(later.querySelector('[data-ad-popunder]'), null);
         assert.equal(later.querySelector('.ad-sticky'), null);
@@ -435,7 +510,7 @@ describe('ads placement', () => {
             now: () => NOW + DAY,
         });
         renewed.setSource('pornhub');
-        assert.match(nextDay.querySelector('[data-ad-popunder]').text, /6117216/);
+        assert.match(nextDay.querySelector('[data-ad-popunder]').text, /6120276/);
         assert.equal(nextDay.querySelector('.ad-sticky').getAttribute('data-ad-zone'), '6117212');
 
         const legal = fakeDocument();
@@ -629,6 +704,7 @@ describe('ads placement', () => {
             /6117216/,
             /1135925/,
             /1135926/,
+            /1136712/,
             /\/src\/ads\.js/,
         ];
         for (const html of [pages.legalPage(), pages.contactPage()]) {

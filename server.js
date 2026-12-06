@@ -11,6 +11,7 @@ const { createTimingLog } = require('./src/feed-logic');
 const { servePornhubEmbed } = require('./lib/pornhub-embed');
 const { createContactService } = require('./lib/contact');
 const pages = require('./lib/pages');
+const seo = require('./lib/seo');
 const ads = require('./src/ads');
 const { mediaOriginFor } = require('./lib/media-origin');
 
@@ -198,6 +199,51 @@ async function handle(req, res) {
         } catch (err) {
             sendJson(res, err.status || 502, { ok: false, error: err.message });
         }
+        return;
+    }
+
+    if (url.pathname === '/robots.txt' && (req.method === 'GET' || req.method === 'HEAD')) {
+        res.writeHead(200, {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Cache-Control': 'no-cache',
+        });
+        res.end(req.method === 'HEAD' ? '' : seo.ROBOTS_TXT);
+        return;
+    }
+
+    if (url.pathname === '/sitemap.xml' && (req.method === 'GET' || req.method === 'HEAD')) {
+        const videos = await seo.collectSitemapVideos(sources);
+        const xml = seo.sitemapXml(seo.publicPages().concat(videos));
+        res.writeHead(200, {
+            'Content-Type': 'application/xml; charset=utf-8',
+            'Cache-Control': 'no-cache',
+        });
+        res.end(req.method === 'HEAD' ? '' : xml);
+        return;
+    }
+
+    const videoRoute = seo.parseVideoPath(url.pathname);
+    if (videoRoute && (req.method === 'GET' || req.method === 'HEAD')) {
+        let found;
+        try {
+            found = await seo.findPublicVideo(sources, videoRoute.sourceId, videoRoute.videoId);
+        } catch (err) {
+            res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+            res.end(req.method === 'HEAD' ? '' : 'Upstream unavailable');
+            console.error(`[video] ${videoRoute.sourceId}/${videoRoute.videoId}:`, err.message);
+            return;
+        }
+        if (!found) {
+            contact.sendHtml(res, 404, req.method === 'HEAD' ? '' : seo.notFoundPage());
+            return;
+        }
+        const shell = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+        contact.sendHtml(res, 200, req.method === 'HEAD' ? '' : seo.videoDocument(shell, found.source, found.video));
+        return;
+    }
+    if (videoRoute) {
+        res.writeHead(405, { Allow: 'GET, HEAD', 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end('Method Not Allowed');
         return;
     }
 

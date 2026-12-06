@@ -564,7 +564,39 @@ function syncAdsSource() {
         // A network change removes the old slides. Put the new ones back
         // into the feed that is already on screen.
         backfillInfeedAds();
+        refreshPopunderTriggers();
     } catch { /* keep the videos */ }
+}
+
+// ExoClick popunder (trigger_method 2) only listens for this class, and only
+// while that network is current and the shared 10-minute cap is open.
+function refreshPopunderTriggers() {
+    const on = Boolean(adsRuntime && adsRuntime.popunderTriggerEnabled && adsRuntime.popunderTriggerEnabled());
+    if (!videoFeed) return;
+    videoFeed.querySelectorAll('.play-pause-overlay, .video-wrapper').forEach((el) => {
+        el.classList.toggle('js-popunder-trigger', on);
+    });
+}
+
+function readOpenVideo() {
+    const node = document.getElementById('shorts-open');
+    if (!node) return null;
+    try {
+        const data = JSON.parse(node.textContent || '');
+        if (!data || !data.source || data.id == null || !data.video || data.video.id == null) return null;
+        return data;
+    } catch {
+        return null;
+    }
+}
+
+let openVideo = readOpenVideo();
+
+function noteVideoTap() {
+    if (!adsRuntime || typeof adsRuntime.onVideoTap !== 'function') return;
+    try {
+        if (adsRuntime.onVideoTap()) setTimeout(refreshPopunderTriggers, 0);
+    } catch { /* a blocked ad must not stop playback */ }
 }
 
 let adsRuntime = null;
@@ -591,10 +623,12 @@ function bootAds() {
                 });
                 if (currentSource) adsRuntime.setSource(currentSource.id);
                 backfillInfeedAds();
+                refreshPopunderTriggers();
                 if (mobileQuery.addEventListener) {
                     mobileQuery.addEventListener('change', () => {
                         try {
                             if (adsRuntime) adsRuntime.sync();
+                            refreshPopunderTriggers();
                         } catch { /* resize must not break playback */ }
                     });
                 }
@@ -1622,6 +1656,18 @@ function sourceOf(video) {
     return (video && video._sourceId) || currentSource.id;
 }
 
+// One event per newly active card. gtag is the inline snippet on the page;
+// a missing or blocked tag is a no-op and must not affect playback.
+function trackVideoView(video) {
+    try {
+        if (typeof gtag !== 'function' || !video) return;
+        const source = String(sourceOf(video) || '').slice(0, 40);
+        const videoId = video.id == null ? '' : String(video.id).slice(0, 80);
+        if (!source || !videoId) return;
+        gtag('event', 'video_view', { source, video_id: videoId });
+    } catch { /* analytics never blocks playback */ }
+}
+
 // Name and color for a source id; one the server no longer lists (a liked
 // video from a removed source) still gets a chip with its id.
 function sourceInfo(sourceId) {
@@ -2329,6 +2375,7 @@ async function playCard(index) {
     const token = ++playToken;
     const leftIndex = currentVideoIndex;
     currentVideoIndex = index;
+    trackVideoView(video);
     const playStartedAt = performance.now();
     const timingKind = firstPlayDone ? 'swipe' : 'startup';
     card._warmEmbed = false;
@@ -3058,6 +3105,7 @@ function bindEmbedShield(overlay) {
                 view: window,
             }));
         }
+        noteVideoTap();
     });
     overlay.addEventListener('wheel', (event) => {
         if (!overlay.closest('.embed-shield')) return;
@@ -3073,9 +3121,24 @@ function setupEventListeners(cards) {
     const indexOf = (node) => Number(node.closest('.video-card').dataset.index);
     all('.play-pause-overlay').forEach((overlay) => {
         bindEmbedShield(overlay);
+        overlay.addEventListener('pointerdown', (event) => {
+            if (event.isPrimary === false) return;
+            overlay._tapX = event.clientX;
+            overlay._tapY = event.clientY;
+            overlay._tapMoved = false;
+        });
+        overlay.addEventListener('pointermove', (event) => {
+            if (overlay._tapX == null) return;
+            if (Math.abs(event.clientX - overlay._tapX) > 12 || Math.abs(event.clientY - overlay._tapY) > 12) {
+                overlay._tapMoved = true;
+            }
+        });
         overlay.addEventListener('click', (event) => {
             const card = overlay.closest('.video-card');
+            const swiped = overlay._tapMoved === true;
+            overlay._tapMoved = false;
             if (card && card.classList.contains('embed-shield')) return;
+            if (!swiped) noteVideoTap();
             const now = Date.now();
             const index = Number(overlay.dataset.index);
             if (now - lastTapTime < 400) {
@@ -3118,7 +3181,9 @@ function setupEventListeners(cards) {
         button.addEventListener('click', async (event) => {
             event.stopPropagation();
             const video = videos[indexOf(button)];
-            const url = (video && (video.externalUrl || video.pageUrl)) || location.href;
+            const url = video && video.id != null
+                ? `${location.origin}/v/${encodeURIComponent(sourceOf(video))}/${encodeURIComponent(video.id)}`
+                : location.href;
             if (navigator.share) {
                 try { await navigator.share({ title: sourceInfo(sourceOf(video)).name, url }); } catch { /* dismissed */ }
             } else {
@@ -3149,6 +3214,7 @@ function setupEventListeners(cards) {
             if (url) window.open(url, '_blank', 'noopener,noreferrer');
         });
     });
+    refreshPopunderTriggers();
 }
 
 // Re-read the hidden flags from /api/sources. The server un-hides a source
@@ -3250,6 +3316,11 @@ async function loadVideos(options = {}) {
         rankingPage = 1;
         rankingHasMore = Boolean(data.hasMore);
         videos = Logic.orderFeed(rankingVideos, feedOrder);
+        if (openVideo && openVideo.source === source.id) {
+            const lead = { ...openVideo.video, _sourceId: source.id };
+            videos = [lead, ...videos.filter((item) => String(item.id) !== String(lead.id))];
+            openVideo = null;
+        }
         setFallbackNote(Logic.joinNotes(switchNote, data.fallback ? data.fallbackReason : '', data.notice));
         if (videos.length === 0) {
             showMessage('動画が見つかりませんでした', 'しばらくしてからもう一度お試しください', retryCurrent);
@@ -3393,6 +3464,7 @@ async function init() {
         sourcesRefreshedAt = Date.now();
         playbackConfig = data.playback || playbackConfig;
         if (Logic.barSources(sources).length === 0) throw new Error('ソースがありません');
+        const opened = readOpenVideo();
         const stored = localStorage.getItem(STORAGE_SOURCE);
         const explicit = localStorage.getItem(STORAGE_SOURCE_EXPLICIT) === '1';
         const migrated = Logic.migrateSavedSource(stored, explicit);
@@ -3410,7 +3482,9 @@ async function init() {
         }
         // A source hidden in config/sources.json is not offered, even if it
         // was the last one this browser used. With nothing saved: 85po.
-        selectSource(Logic.initialSource(visibleSources(), saved), false);
+        const openedSource = opened && visibleSources().find((source) => source.id === opened.source);
+        if (openedSource) selectSource(openedSource, false);
+        else selectSource(Logic.initialSource(visibleSources(), saved), false);
         renderSourceBar();
         renderPeriodBar();
         await loadVideos();

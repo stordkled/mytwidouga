@@ -99,6 +99,8 @@ test('legal and contact pages cover the required policy and hide the inbox', () 
         assert.equal(html.includes(DEFAULT_FORWARD_TO), false);
         assert.match(html, /<meta name="6a97888e-site-verification" content="219cc01e9737172a570d4f1197a8f818">/);
         assert.match(html, /<meta name="juicyads-site-verification" content="be7dd67d0cb72775930e8af5f7e5462f">/);
+        assert.match(html, /https:\/\/www\.googletagmanager\.com\/gtag\/js\?id=G-11RVCML8E3/);
+        assert.match(html, /gtag\('config', 'G-11RVCML8E3'\)/);
     }
     assert.match(legal, /does not produce/);
     assert.match(legal, /embedded from third-party platforms/);
@@ -415,6 +417,8 @@ test('the HTTP endpoints render the pages and enforce the form rules', async (t)
     const home = await request(port, 'GET', '/');
     assert.equal(home.status, 200);
     for (const tag of verification) assert.match(home.body, new RegExp(tag));
+    assert.match(home.body, /gtag\/js\?id=G-11RVCML8E3/);
+    assert.match(home.body, /gtag\('config', 'G-11RVCML8E3'\)/);
     assert.match(home.body, /href="\/legal"/);
     assert.match(home.body, /href="\/contact"/);
     assert.equal(home.body.includes(DEFAULT_FORWARD_TO), false);
@@ -424,12 +428,14 @@ test('the HTTP endpoints render the pages and enforce the form rules', async (t)
     assert.match(legal.body, /<h1>2257 and DMCA<\/h1>/);
     assert.match(legal.body, /href="\/contact"/);
     for (const tag of verification) assert.match(legal.body, new RegExp(tag));
+    assert.match(legal.body, /gtag\/js\?id=G-11RVCML8E3/);
     assert.equal(legal.body.includes(DEFAULT_FORWARD_TO), false);
 
     const form = await request(port, 'GET', '/contact');
     assert.equal(form.status, 200);
     assert.match(form.body, /<form method="post" action="\/contact"/);
     for (const tag of verification) assert.match(form.body, new RegExp(tag));
+    assert.match(form.body, /gtag\/js\?id=G-11RVCML8E3/);
     assert.equal(form.body.includes(DEFAULT_FORWARD_TO), false);
 
     assert.equal((await request(port, 'GET', '/api/contact')).status, 405);
