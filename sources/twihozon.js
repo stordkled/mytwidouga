@@ -271,6 +271,7 @@ function parsePlayTitle(html) {
 }
 
 const MAX_PROBES = 6;
+const PROBE_TIMEOUT_MS = 3500;
 
 function transientStatus(status) {
     return status === 0 || status === 408 || status === 429 || status >= 500;
@@ -309,11 +310,17 @@ async function resolvePlayback(id) {
     const candidates = [...new Set([...allVideos(html), ...(knownVariants.get(id) || [])])].slice(0, MAX_PROBES);
     if (candidates.length === 0) throw unavailable('no video.twimg.com MP4 on the play page');
     const statuses = [];
-    for (const url of candidates) {
-        const probe = await probeMedia(url, { timeout: 6000 });
+    const probeVariant = (url) => probeMedia(url, { timeout: PROBE_TIMEOUT_MS });
+    for (const url of candidates.slice(0, 2)) {
+        const probe = await probeVariant(url);
         if (probe.ok) return withTitle({ kind: 'file', url }, title);
         statuses.push(probe.status);
     }
+    const remaining = candidates.slice(2);
+    const probes = await Promise.all(remaining.map(probeVariant));
+    const playable = probes.findIndex((probe) => probe.ok);
+    if (playable !== -1) return withTitle({ kind: 'file', url: remaining[playable] }, title);
+    statuses.push(...probes.map((probe) => probe.status));
     // A probe that could not reach the CDN (0) or got a transient
     // 408/429/5xx says nothing about the media: let the player's own ladder
     // try the best URL instead of calling it deleted and skipping it.
