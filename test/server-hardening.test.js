@@ -3,6 +3,7 @@
 process.env.SOURCE_ENABLED_TWIKEEP = '1';
 process.env.SOURCE_ENABLED_TWIHOZON = '1';
 process.env.SOURCE_ENABLED_PORNHUB = '1';
+process.env.SOURCE_ENABLED_85PO = '1';
 process.env.SOURCE_ENABLED_TOKYOMOTION = '1';
 
 const test = require('node:test');

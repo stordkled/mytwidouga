@@ -1,6 +1,8 @@
-const { loadHtml, cleanText, absUrl } = require('../lib/html');
+const { loadHtml, cleanText, absUrl, openGraph } = require('../lib/html');
 const { UA, getText, responseFailure } = require('../lib/http');
 const { withMirror, activeBase, embedTemplateFor, fillTemplate } = require('../lib/mirrors');
+const { normalizePage } = require('../lib/video');
+const { cachePlaylistText } = require('../lib/proxy');
 
 // Most-viewed boards. Pornhub's public listing is /video?o=mv with t=t|w|m
 // (today / week / month). There is no 3-day board. Logged-out sessions in some
@@ -8,6 +10,8 @@ const { withMirror, activeBase, embedTemplateFor, fillTemplate } = require('../l
 // that page so we don't present it as the ranking.
 //
 // Card markup (SELECTORS) matches the live pcVideoListItem component.
+// Only cards inside #videoCategory are the ranking. The same class is used
+// for sidebar, ad, and related blocks; those are not part of the list.
 // Playback is resolved per video from mediaDefinitions on the watch page,
 // which is HLS on *.phncdn.com. embedUrl is the iframe fallback.
 
@@ -46,6 +50,19 @@ function currentBase() {
     return activeBase('pornhub') || ORIGIN;
 }
 
+function hasVideoCategory(html) {
+    return /id\s*=\s*["']videoCategory["']/i.test(html || '');
+}
+
+function insideVideoCategory(node) {
+    let current = node;
+    while (current) {
+        if (typeof current.getAttribute === 'function' && current.getAttribute('id') === 'videoCategory') return true;
+        current = current.parentNode;
+    }
+    return false;
+}
+
 function listingIsRanking(html, finalUrl) {
     let path = '';
     try {
@@ -55,15 +72,28 @@ function listingIsRanking(html, finalUrl) {
     }
     if (!/^\/video(\/|$)/.test(path)) return false;
     if (/pageKeyStat\s*=\s*["']sfw_homepage["']/.test(html)) return false;
-    return html.includes('pcVideoListItem');
+    return hasVideoCategory(html) && html.includes('pcVideoListItem');
+}
+
+function rankingUrl(base, query, page) {
+    return `${base}/video?o=mv&${query}&page=${normalizePage(page)}`;
+}
+
+function emptyPage() {
+    const videos = [];
+    videos.pageExhausted = true;
+    return videos;
 }
 
 function parseListing(html, base = ORIGIN) {
     const root = loadHtml(html);
     const videos = [];
+    const seen = new Set();
     for (const card of root.querySelectorAll(SELECTORS.card)) {
+        if (!insideVideoCategory(card)) continue;
         const vkey = card.getAttribute('data-video-vkey');
-        if (!vkey) continue;
+        if (!vkey || seen.has(vkey)) continue;
+        seen.add(vkey);
         const titleEl = card.querySelector(SELECTORS.title);
         const link = card.querySelector(SELECTORS.link);
         const img = card.querySelector('img');
@@ -90,6 +120,12 @@ function parseListing(html, base = ORIGIN) {
         });
     }
     return videos;
+}
+
+function watchLikes(html) {
+    const count = loadHtml(html).querySelector('.ratingWrap .votesUp')?.getAttribute('data-rating');
+    const likes = Number(count);
+    return /^\d+$/.test(count || '') && Number.isSafeInteger(likes) ? likes : null;
 }
 
 function extractMediaDefinitions(html) {
@@ -195,7 +231,9 @@ async function playlistText(url, referer) {
     const response = await fetchBytes(url, referer);
     const text = await response.text();
     if (!response.ok || !text.startsWith('#EXTM3U')) return null;
-    return { text, url: response.url || url };
+    const finalUrl = response.url || url;
+    cachePlaylistText(url, text, finalUrl);
+    return { text, url: finalUrl };
 }
 
 async function startsWithSyncByte(url, referer) {
@@ -342,6 +380,7 @@ async function findPlayable(base, id, embedUrl = '', { directOnly = false } = {}
     const pageUrl = embedUrl || `${base}/view_video.php?viewkey=${id}`;
     const referer = `${base}/`;
     let cookie = PAGE_HEADERS.Cookie;
+    let likes = null;
     for (let attempt = 0; attempt < (embedUrl ? 1 : RESOLVE_ATTEMPTS); attempt += 1) {
         const response = await getText(pageUrl, {
             timeout: 12000,
@@ -350,6 +389,7 @@ async function findPlayable(base, id, embedUrl = '', { directOnly = false } = {}
         });
         const failure = responseFailure(response);
         if (failure) throw new Error(failure);
+        if (!embedUrl && likes == null) likes = watchLikes(response.text);
         cookie = mergeCookies(cookie, response.cookies);
         let file = null;
         let hls = null;
@@ -384,10 +424,10 @@ async function findPlayable(base, id, embedUrl = '', { directOnly = false } = {}
         const chosen = choosePlayable(file, hls);
         if (chosen) {
             console.log(`[pornhub] playable ${chosen.kind} on attempt ${attempt + 1} (${new URL(chosen.url).host})`);
-            return chosen;
+            return { media: chosen, likes };
         }
     }
-    return null;
+    return { media: null, likes };
 }
 
 function getEmbedUrl(video, base = currentBase()) {
@@ -405,18 +445,19 @@ async function resolveEmbedPlayback(id, { directOnly = false } = {}) {
     // request arrives. Try the configured mirrors again for the embed itself.
     const { result } = await withMirror('pornhub', DEFAULT_BASES, async (base) => {
         const embedUrl = getEmbedUrl({ id }, base);
-        const media = await findPlayable(new URL(embedUrl).origin, id, embedUrl, { directOnly });
+        const { media } = await findPlayable(new URL(embedUrl).origin, id, embedUrl, { directOnly });
         if (!media) throw new Error('No playable media in Pornhub embed');
         return media;
     });
     return result;
 }
 
-async function fetchRanking(periodId) {
+async function fetchRanking(periodId, options = {}) {
     const period = PERIODS[periodId];
     if (!period) throw new Error(`pornhub has no period ${periodId}`);
+    const page = normalizePage(options.page);
     const { result } = await withMirror('pornhub', DEFAULT_BASES, async (base) => {
-        const url = `${base}/video?o=mv&${period.query}`;
+        const url = rankingUrl(base, period.query, page);
         const response = await getText(url, {
             timeout: 12000,
             headers: PAGE_HEADERS,
@@ -425,25 +466,80 @@ async function fetchRanking(periodId) {
         const failure = responseFailure(response);
         if (failure) throw new Error(failure);
         if (!listingIsRanking(response.text, response.url)) {
+            // A deep page with no list is the end of the board, not a mirror
+            // failure. Page 1 still has to be a real ranking.
+            if (page > 1) return emptyPage();
             throw new Error('redirected away from the ranking');
         }
         const videos = parseListing(response.text, base);
-        if (videos.length === 0) throw new Error('no ranking cards');
+        if (videos.length === 0) {
+            if (page > 1) return emptyPage();
+            throw new Error('no ranking cards');
+        }
         return videos;
     });
     return result;
 }
 
+function shareCard(html, id, pageUrl, referer) {
+    const text = String(html || '');
+    if (!text.includes(id)) return null;
+    const head = text.slice(0, 6000);
+    if (/video (?:has been |was )?removed|no longer available|this content is unavailable|page not found/i.test(head)) {
+        return null;
+    }
+    const meta = openGraph(text);
+    const title = cleanText(meta.title).replace(/\s+[-|]\s+Pornhub(?:\.com)?\s*$/i, '');
+    if (!title) return null;
+    return {
+        id: String(id),
+        title,
+        thumbUrl: meta.image || '',
+        pageUrl,
+        externalUrl: pageUrl,
+        playback: { kind: 'resolve', referer },
+    };
+}
+
+async function describeVideo(id) {
+    if (!/^[a-zA-Z0-9]{1,80}$/.test(String(id || ''))) return null;
+    try {
+        const { result } = await withMirror('pornhub', DEFAULT_BASES, async (base) => {
+            const pageUrl = `${base}/view_video.php?viewkey=${encodeURIComponent(id)}`;
+            const response = await getText(pageUrl, {
+                timeout: 12000,
+                headers: PAGE_HEADERS,
+                referer: `${base}/`,
+            });
+            const failure = responseFailure(response);
+            if (failure) throw new Error(failure);
+            const card = shareCard(response.text, id, pageUrl, `${base}/`);
+            if (!card) throw new Error('not a video');
+            return card;
+        });
+        return result;
+    } catch (err) {
+        if (/not a video|HTTP 404/.test(err && err.message) && !/block page|HTTP 5|timed out|timeout/i.test(err.message)) {
+            return null;
+        }
+        throw err;
+    }
+}
+
 async function resolvePlayback(id) {
     if (!/^[a-zA-Z0-9]+$/.test(id)) throw new Error('Invalid Pornhub video id');
     const embedUrl = getEmbedUrl({ id });
+    let likes = null;
+    let playback;
     try {
         const { result } = await withMirror('pornhub', DEFAULT_BASES, async (base) => {
-            const media = await findPlayable(base, id);
+            const watched = await findPlayable(base, id);
+            likes = watched.likes ?? likes;
+            const { media } = watched;
             if (!media) throw new Error('no playable media');
             return media;
         });
-        return {
+        playback = {
             kind: result.kind,
             url: result.url,
             embedUrl,
@@ -452,8 +548,10 @@ async function resolvePlayback(id) {
         };
     } catch (err) {
         if (!embedUrl) throw err;
-        return { kind: 'embed', url: embedUrl, embedUrl, referer: `${currentBase()}/` };
+        playback = { kind: 'embed', url: embedUrl, embedUrl, referer: `${currentBase()}/` };
     }
+    if (likes != null) playback.stats = { likes };
+    return playback;
 }
 
 module.exports = {
@@ -468,12 +566,16 @@ module.exports = {
         return `${currentBase()}/`;
     },
     timeoutMs: 60000,
+    paged: true,
     fetchRanking,
+    describeVideo,
+    shareCard,
     resolvePlayback,
     resolveEmbedPlayback,
     getEmbedUrl,
     parseListing,
     listingIsRanking,
+    rankingUrl,
     extractMediaDefinitions,
     pickMedia,
     rankMedia,

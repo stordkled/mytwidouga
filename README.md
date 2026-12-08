@@ -95,7 +95,11 @@ sudo docker compose ps
 | `BASIC_AUTH_USER` | 任意 | `friend` | 共有ユーザー名。`:` は使えません。 |
 | `PORT` | 任意 | `3000` | コンテナ内でアプリが待ち受けるポート。外向きは常に 80/443 です。 |
 | `APP_MEMORY_LIMIT` | 任意 | `512m` | アプリのメモリ上限。 |
-| `TRUST_PROXY` | Compose が設定 | `1` | Caddy からの転送情報を信頼します。アプリを直接公開するときは設定しないでください。 |
+| `RESEND_API_KEY` | 任意 | なし | 設定したときだけ問い合わせを Resend で転送します。空なら保存のみです。 |
+| `CONTACT_FORWARD_TO` | 任意 | `ss2@mail.grokbot.com` | 転送先。どのページにも表示しません。 |
+| `CONTACT_FROM` | 任意 | `TWIVIDEO Shorts <contact@twishorts.stream>` | 転送メールの From。Resend が受け取れる送信元にしてください。 |
+| `CONTACT_STORE` | 任意 | `data/contact-submissions.jsonl` | 送信を追記する JSON Lines。Compose では `/app/data` のボリュームです。 |
+| `TRUST_PROXY` | Compose が設定 | `1` | Caddy からの転送情報を信頼します。アプリを直接公開するときは設定しないでください。問い合わせの回数制限もこの接続元を使います。 |
 | `MAX_PROXY_STREAMS` など | 任意 | 下記参照 | 再生や中継の設定は「Domains, cache, and embeds」の表にあり、`.env` に書けば反映されます。 |
 
 ログインに成功すると 30 日間有効な Cookie が発行されます。同じ接続元から 10 回失敗すると、その接続元は最大 15 分間ログインできません。
@@ -125,7 +129,7 @@ curl -u friend https://<DOMAIN>/api/status   # パスワードを聞かれます
 - **再生できるサイトは家と変わることがあります。** データセンターの IP は配信元にブロックされやすく、一部のソースが表示されない場合があります。
 - **利用規約を確認してください。** アダルトコンテンツの中継を禁止している VPS があります。配信元サイトの規約と、利用者が成人であることも確認してください。
 - **`.env` は共有もコミットもしないでください。** `.gitignore` と `.dockerignore` で除外済みです。
-- **`docker compose down -v` は使わないでください。** 証明書のボリュームも消えます。停止だけなら `sudo docker compose down` です。
+- **`docker compose down -v` は使わないでください。** 証明書のボリュームと、問い合わせ記録の `contact_data` も消えます。停止だけなら `sudo docker compose down` です。
 - **Chrome はイメージに入っていません。** 今のソースは使っていません。将来必要になったら、Chrome を含むイメージに変更し `PUPPETEER_EXECUTABLE_PATH` を設定してください。
 
 ## Domains, cache, and embeds
@@ -157,11 +161,13 @@ Edit `config/sources.json`, or override it without a code change:
 
 `twivideo` is `"hidden": true` in the shipped config: from this network it answers with a Cloudflare page, so it is not offered and the server does not probe it on every start.
 
-**Only 85po is offered right now.** Pornhub, TokyoMotion, TWIVIDEO, TwiKeep, and Twihozon are `"enabled": false` in `config/sources.json` (TWIVIDEO is also `"hidden": true`). Their adapters stay registered. They are left out of the switcher, horizontal swipe, and `GET /api/sources`. Their rankings are not fetched (`/api/videos` returns `disabled: true`). Saved bookmarks stay and can still resolve. `GET /api/status` lists them in `disabledSources`. A browser with nothing saved, or with a saved source that is now disabled or hidden, opens on 85po (`DEFAULT_SOURCE_ID` in `src/feed-logic.js`).
+**85po is the main source.** It is `"enabled": true` and listed first in `sources/index.js`, so the switcher and `GET /api/sources` put it above Pornhub. `DEFAULT_SOURCE_ID` in `src/feed-logic.js` is `85po`. A browser with nothing saved opens on 85po. A stored `shorts.source` of `pornhub` from before explicit picks were recorded (Pornhub was the automatic feed) is cleared so the top page is 85po again. A source the user actually picks is stored with `shorts.source.explicit` and is kept. TokyoMotion, TWIVIDEO, TwiKeep, and Twihozon are `"enabled": false` (TWIVIDEO is also `"hidden": true`). Their adapters stay registered. They are left out of the switcher, horizontal swipe, and `GET /api/sources`. Their rankings are not fetched (`/api/videos` returns `disabled: true`). Saved bookmarks stay and can still resolve. `GET /api/status` lists them in `disabledSources`.
 
-To bring a source back, remove its `"enabled": false` or set `SOURCE_ENABLED_PORNHUB=1`, `SOURCE_ENABLED_TOKYOMOTION=1`, `SOURCE_ENABLED_TWIVIDEO=1`, `SOURCE_ENABLED_TWIKEEP=1`, or `SOURCE_ENABLED_TWIHOZON=1`. TWIVIDEO also needs `"hidden": true` removed or `SOURCE_HIDDEN_TWIVIDEO=0`, because that flag hides it even when it is enabled. The default stays 85po until `DEFAULT_SOURCE_ID` is changed. Config edits apply without a restart.
+To bring a source back, remove its `"enabled": false` or set `SOURCE_ENABLED_TOKYOMOTION=1`, `SOURCE_ENABLED_TWIVIDEO=1`, `SOURCE_ENABLED_TWIKEEP=1`, or `SOURCE_ENABLED_TWIHOZON=1`. TWIVIDEO also needs `"hidden": true` removed or `SOURCE_HIDDEN_TWIVIDEO=0`, because that flag hides it even when it is enabled. Config edits apply without a restart.
 
-The switcher order is the order in `sources/index.js`. With the other sources disabled, the only offered site is 85po, so a horizontal swipe stays there. Automatic switching after a failure follows the same order and skips disabled or hidden sources.
+The switcher order is the order in `sources/index.js` (85po, then Pornhub). A horizontal swipe moves between the offered sites and loops at the ends. Automatic switching after a failure follows the same order and skips disabled or hidden sources.
+
+85po and Pornhub rankings page upstream as the feed scrolls (`from` on 85po, `page` on Pornhub). Each page is cached briefly (bounded). Videos already returned for that board are not repeated. After 85po's catalog ends, the client reshuffles the videos it has seen and keeps appending them. Pornhub stops at the end of its board. `RANKING_MAX` caps one response, not the length of the feed.
 
 Thumbnails load straight from the CDN with `referrerpolicy=no-referrer`. If that image fails, that source's posters fall back to `/proxy/media`. Set `SOURCE_THUMBS_85PO=proxy` (or `direct`) to skip the probe. A source whose ranking keeps failing is removed from the switcher (`hideFailedSources`, default on, after `hideAfterFailures` consecutive failures, default 3; a block page counts as one failure like any other). A hidden source comes back after `hiddenRetryMs` (default 10 minutes, `HIDDEN_RETRY_MS`); one success clears its record, one more failure hides it again. `HIDE_FAILED_SOURCES=0` keeps every tab. When a ranking fails the feed moves to the next source that is neither hidden nor already failed, and the note bar says why; when none is left it stops and shows a retry button. TwiKeep takes `/api/videos?metric=downloads|views` (the bottom bar has a 保存数/表示数 toggle), and each metric is cached separately.
 
@@ -176,7 +182,7 @@ In `auto`, each source remembers the first step that starts playback:
 
 The step that worked is remembered per source and media kind for 30 minutes (memory and `shorts.ladder` in `localStorage`) and tried first next time; the other steps stay behind it, and a remembered step that fails is forgotten. An embed is never remembered. A step without data gives up after 6 s (direct), 7 s (playlist-proxy) or 12 s (full relay, which may wait in the 8 s queue). An HLS step counts as working only once a video frame is decoded; if a segment has arrived by the deadline, it gets 3 s more for that frame.
 
-While a video plays, the next two cards are resolved. The next one buffers (`preload="auto"`) and the one after loads metadata when they can play direct; cards further away are released. Media that needs the full relay is resolved but not buffered ahead, because a viewer has two relay slots and the playing video holds one.
+Once the video on screen is playing, the next 5 cards (`FeedLogic.PRELOAD_NEXT`) each fetch only about their first 10 s, two at a time and nearest first (`src/direct-prebuffer.js`): a bitrate-sized Range read kept as a blob for MP4, the playlist and opening segments for HLS. Requests go straight to the CDN or the `MEDIA_ORIGIN` relay; a swipe, feed switch, ad, rebuffer or the card on screen opening its full URL aborts them, blobs are freed (8 MB per card, 48 MB total), and without CORS or Range the preload is skipped. `FeedLogic.preloadPolicy(navigator.connection)` turns it off for Save-Data, limits 2g to metadata for one card and 3g to 2 cards, and re-checks on `change`. The Pornhub 5 s start offset still applies on play.
 
 **Timings**: `GET /api/status` has `timings` (per `source:stage`: `ranking`, `resolve`, their `-cached` forms, `proxy-first-byte`; count, p50, p95, max). In the browser console, `shortsTimings()` reports `startup` (from page open), `swipe` (from the moment the card starts playing, so the scroll itself is not counted), their `-resolve` part, `mode-<step>` (the whole wait until that step played) and `step-<step>-ok|fail` (that step alone) in ms.
 
@@ -222,13 +228,15 @@ None of the sites publish a 3-day board. Only TwiKeep has a 1年 board; asking a
 
 **ランダム順（デフォルト）**: each ranking plays in a weighted random order (Efraimidis–Spirakis, `key = random^(1/weight)`, no repeats), reshuffled on every load or source/period/metric switch. The weight comes from saves (TwiKeep 保存数, Twihozon 保存) > likes > views > board rank, with "1.2K" / "12,345" / "1万" parsed, log-compressed, curved (squared, `WEIGHT_CURVE = 2`) so the popular end of a board comes up front clearly, and floored (`MIN_WEIGHT = 0.05`, about 1/20 of the top) so lower videos still turn up now and then. On a 24-video board ranked by position only, No.1 opens about 1 time in 5 and one of the top five about 6 times in 10, versus 1 in 24 and 5 in 24 for a plain shuffle; the bottom bar's ランダム/ランキング順 button switches back to the board order (`shorts.order` in `localStorage`). The ブクマ list never goes through this weighted order (its own ランダム再生 is a plain shuffle, below). The logic lives in `src/feed-logic.js` (`orderFeed`, `appendFeed`, `feedWeights`). `/api/videos` serves a board 24 videos at a time (`&page=2`, `hasMore`); scrolling near the end fetches the next page, orders it the same way, and appends it without repeating a video already in the feed.
 
-The last site and its period are stored in `localStorage`. A browser with nothing saved opens on 85po (`DEFAULT_SOURCE_ID` in `src/feed-logic.js`). A saved site that is hidden, disabled, or no longer exists falls back the same way; one the server no longer has (MissAV, for example) is also cleared from `localStorage`.
+The last site and its period are stored in `localStorage`. `DEFAULT_SOURCE_ID` is still 85po, and the shipped config disables that source, so a browser with nothing saved opens on Pornhub. A saved site that is hidden, disabled, or no longer exists falls back the same way; one the server no longer has (MissAV, for example) is also cleared from `localStorage`.
 
 **85po prebuffer:** on the 85po ranking feed the next 3 direct MP4s are fetched as soon as the feed loads, capped at about the first 10 seconds (a Range read aborted at a byte budget, then played from a blob so a swipe starts from that buffer). After the viewer stays 3 seconds, only that video is allowed to buffer the rest of the file; the others stay capped. Swiping away aborts the one that was left. Save-Data, 2g, and 3g load metadata for the next video only. This path does not use the media relay. Details and tradeoffs are in `src/direct-prebuffer.js`.
 
 **シークバー**: each card has a seek bar at the bottom with the current time and the length (`1:05 / 3:20`). Tap or drag it (touch or mouse) to jump; the seek happens on release, so a drag over a relayed video opens one new range request instead of one per move. On a computer ←/→ move 5 seconds. It works the same for direct, playlist-proxy (HLS) and full proxy playback because all three play in the card's own `<video>`. An embed (iframe) hides it. Until something seekable is loaded, or for a stream of unknown length, it shows `--:--` (or `LIVE`) and is not draggable; a live HLS window is seekable inside the window. The strip is its own touch target above the play/pause layer with `touch-action: none` and pointer capture, so a drag on it never swipes to the next video and a tap on it never counts toward a double-tap いいね. Time formatting and the position math are `formatTime`, `seekInfo`, `seekRatio`, `seekTarget`, `seekBy` and `seekbarState` in `src/feed-logic.js`.
 
 **ブクマ（いいね一覧）**: ♥ (or a double tap) saves the video in `localStorage` (`shorts.bookmarks`: source, id, page URL, title, thumbnail, liked time, and the original `playback` object for the usual ladder), newest first, at most 500 (the oldest is dropped; a full or broken storage trims or is ignored instead of crashing). The ブクマ button at the right of the site bar plays them in the same vertical feed; a video that no longer plays is skipped with a note but stays in the list until you tap ♥ again, and the bottom bar returns to the ranking.
+
+The number under ♥ is one combined figure: the user's own like (1 if this browser bookmarked the video, otherwise 0) plus the source count, or 0 when the source has none, shown as `3,901` or `1.2万`. Playback resolution still reads 85po's vote data and Pornhub's thumbs-up count from the watch pages it already fetches. Tapping ♥ toggles your own like but does not change the stored source count.
 
 **下部のブクマ入口**: the bottom bar also has a ブクマ button (with the count) next to the period buttons; it opens the same いいね一覧. The header button stays.
 
@@ -331,6 +339,16 @@ What cannot be reduced, and why:
 - **TokyoMotion's `/vsrc/` MP4 does not play direct in Chrome** (the ladder ends on the relay), so it is relayed as well.
 - **No shared segment cache.** Friends watching the same video within 3 minutes get the same signed URL, but caching video segments on the server would need either a lot of RAM or a disk cache with eviction. It is not worth it at this size.
 - **The relay limiter is per process.** Running several Node processes multiplies the cap.
+
+## Legal pages and the contact form
+
+`/legal` is the English 18 U.S.C. § 2257 exemption statement and the DMCA policy. `/contact` is the complaint form (name, email, type, optional URL, message). The header of the feed links to both, and the legal pages repeat those links in the top bar and the footer. The feed links sit in the site bar, outside the vertical swipe surface.
+
+Every submission is appended to `CONTACT_STORE` (one JSON object per line) before any email is attempted. The directory is created if needed. In Compose, the `app` service mounts the `contact_data` volume at `/app/data`, which stays writable while the rest of the container is read-only. A host setup that runs this app under a different service name should mount a writable directory at that same path and leave the service name as it is.
+
+If `RESEND_API_KEY` is set, the server then POSTs to the Resend email API. `CONTACT_FORWARD_TO` is the inbox (default `ss2@mail.grokbot.com`) and `CONTACT_FROM` is the From address (default `TWIVIDEO Shorts <contact@twishorts.stream>`). The visitor’s email is the Reply-To. Neither address is rendered on any page. With no API key the form still stores the submission and tells the visitor it was received.
+
+A hidden `hp_field` that is filled in is discarded. A visitor who passes validation can send 5 messages per 10 minutes per IP (`TRUST_PROXY=1` uses the first `X-Forwarded-For` hop, the same key as the rest of the app).
 
 ## Tests
 

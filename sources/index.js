@@ -1,7 +1,7 @@
 const { TtlCache, withTimeout } = require('../lib/cache');
 const { resolvePeriod } = require('../lib/periods');
 const {
-    finalizeVideos, pageRanking, PAGE_SIZE, RANKING_MAX,
+    finalizeVideos, dedupeVideos, pageRanking, normalizePage, PAGE_SIZE, RANKING_MAX,
 } = require('../lib/video');
 const mirrors = require('../lib/mirrors');
 const { withAutoplay } = require('../lib/playback');
@@ -9,12 +9,14 @@ const { resolveCacheTtl } = require('../src/feed-logic');
 
 // Register a source by adding its module here. The file must export the
 // fields documented in the README section "Adding a source".
-// The order is the switcher order and the automatic fallback order. A
-// browser with nothing saved opens on 85po (DEFAULT_SOURCE_ID in
-// src/feed-logic.js). Sources with "enabled": false stay registered.
+// The order is the switcher order and the automatic fallback order.
+// 85po is the main source: first in the switcher, and the feed a browser
+// opens on (DEFAULT_SOURCE_ID in src/feed-logic.js). When it is disabled,
+// the first offered source is used. Sources with "enabled": false stay
+// registered.
 const adapters = [
-    require('./pornhub'),
     require('./85po'),
+    require('./pornhub'),
     require('./twivideo'),
     require('./twikeep'),
     require('./tokyomotion'),
@@ -48,6 +50,16 @@ for (const adapter of adapters) {
 // Bounded: resolve keys are per video id and would otherwise grow forever.
 const rankingCache = new TtlCache({ maxEntries: 100 });
 const resolveCache = new TtlCache({ maxEntries: 500 });
+// One entry per upstream page (85po `from`, Pornhub `page`). Small on purpose:
+// a deep scroll must not keep every page of HTML-sized video lists.
+const PAGE_CACHE_MAX = 48;
+const pageCache = new TtlCache({ maxEntries: PAGE_CACHE_MAX });
+// Ids already returned for a board, so a later page can drop repeats even
+// after the page objects themselves were evicted. Caps are the whole catalog
+// (Pornhub stops near 20k) and a handful of boards (source x period x metric).
+const SEEN_BOARD_MAX = 24;
+const SEEN_ID_MAX = 20000;
+const seenBoards = new Map();
 // Consecutive ranking failures per source. Every failure counts once, a
 // block page included: one Cloudflare page (or one timeout) is often
 // transient and must not hide a source. After hideAfterFailures failures in
@@ -169,6 +181,9 @@ function playbackConfig() {
         mode: global.playbackMode,
         fullProxyEnabled: global.fullProxyEnabled,
         maxProxyStreams: global.maxProxyStreams,
+        // Informational: the per-viewer relay cap (FeedLogic.relayStreamsPerViewer).
+        // Ahead-card relay prefixes use their own server pool, not these slots.
+        maxProxyStreamsPerClient: global.maxProxyStreamsPerClient,
         sources: Object.fromEntries(adapters.map((adapter) => [adapter.id, mirrors.playbackModeFor(adapter.id)])),
         startOffsets: Object.fromEntries(adapters.map((adapter) => [adapter.id, mirrors.startOffsetFor(adapter.id)])),
         thumbs: Object.fromEntries(adapters.map((adapter) => {
@@ -231,8 +246,140 @@ function errorMessage(err) {
 
 // Key for one board. A source with metrics (TwiKeep 保存数/表示数) keeps one
 // entry per metric, so switching metric never serves the other board.
-function rankingCacheKey(sourceId, periodId, metric) {
-    return metric ? `${sourceId}:${periodId}:${metric}` : `${sourceId}:${periodId}`;
+// A 4th argument is one upstream page of a paged source (`:p2`).
+function rankingCacheKey(sourceId, periodId, metric, page) {
+    const base = metric ? `${sourceId}:${periodId}:${metric}` : `${sourceId}:${periodId}`;
+    const n = Number.parseInt(page, 10);
+    if (Number.isFinite(n) && n >= 1) return `${base}:p${n}`;
+    return base;
+}
+
+function resetRankingCache() {
+    rankingCache.clear();
+    pageCache.clear();
+    seenBoards.clear();
+}
+
+function touchSeen(key, now, ttl) {
+    let hit = seenBoards.get(key);
+    if (!hit || hit.expires <= now) hit = { pages: new Map(), count: 0, expires: now + ttl };
+    hit.expires = now + ttl;
+    seenBoards.delete(key);
+    seenBoards.set(key, hit);
+    while (seenBoards.size > SEEN_BOARD_MAX) {
+        seenBoards.delete(seenBoards.keys().next().value);
+    }
+    return hit;
+}
+
+function idsBefore(key, page, now) {
+    const hit = seenBoards.get(key);
+    if (!hit || hit.expires <= now) return [];
+    const ids = [];
+    for (const [n, list] of hit.pages) {
+        if (n < page) ids.push(...list);
+    }
+    return ids;
+}
+
+function rememberPage(key, page, videos, now, ttl) {
+    const hit = touchSeen(key, now, ttl);
+    const prev = hit.pages.get(page);
+    if (prev) hit.count -= prev.length;
+    const ids = [];
+    for (const video of videos || []) {
+        if (!video || video.id == null || video.id === '') continue;
+        if (hit.count >= SEEN_ID_MAX) break;
+        ids.push(String(video.id));
+        hit.count += 1;
+    }
+    hit.pages.set(page, ids);
+}
+
+// One upstream page. The page cache stores that page; repeats of ids from
+// earlier pages of the same board are removed on the way out. An empty page
+// (or a page that adds nothing new) is the end of the catalog. 85po then
+// sets `loop` so the client reshuffles what it has already shown.
+async function fetchPagedRanking(adapter, resolved, metric, page) {
+    const ttl = adapter.cacheTtlMs || mirrors.settings().cacheTtlMs;
+    const timeout = adapter.timeoutMs || mirrors.settings().requestTimeoutMs;
+    const cacheKey = rankingCacheKey(adapter.id, resolved.period.id, metric, page);
+    const seenKey = rankingCacheKey(adapter.id, resolved.period.id, metric);
+    try {
+        const loaded = await pageCache.getOrLoad(cacheKey, ttl, async () => {
+            const fetchOptions = { page };
+            if (metric) fetchOptions.metric = metric;
+            const videos = await withTimeout(
+                Promise.resolve(adapter.fetchRanking(resolved.period.id, fetchOptions)),
+                timeout,
+                adapter.name
+            );
+            const notice = videos && typeof videos.notice === 'string' ? videos.notice : '';
+            const reportedEmpty = Boolean(videos && videos.pageExhausted);
+            const finalized = finalizeVideos(withEmbeds(adapter, videos), RANKING_MAX);
+            if (page === 1 && finalized.length === 0) {
+                throw new Error(`${adapter.name} returned an empty ranking`);
+            }
+            // Ranks keep counting across pages (page 2 starts at No.25 when
+            // each page is PAGE_SIZE). One response is still capped by
+            // RANKING_MAX; the feed is not.
+            const offset = (page - 1) * PAGE_SIZE;
+            for (let i = 0; i < finalized.length; i += 1) {
+                const rank = offset + i + 1;
+                finalized[i].rank = rank;
+                finalized[i].rankLabel = `No.${rank}`;
+            }
+            return {
+                videos: finalized,
+                pageExhausted: reportedEmpty || finalized.length === 0,
+                notice,
+            };
+        });
+        const now = Date.now();
+        rememberPage(seenKey, page, loaded.value.videos, now, ttl);
+        const unique = dedupeVideos(loaded.value.videos, idsBefore(seenKey, page, now));
+        const nothingNew = page > 1 && unique.length === 0;
+        const exhausted = loaded.value.pageExhausted || nothingNew;
+        const loop = Boolean(adapter.loops) && page > 1 && exhausted;
+        noteSourceResult(adapter.id, true);
+        const result = {
+            ok: true,
+            cached: loaded.cached,
+            paged: true,
+            page,
+            hasMore: !exhausted,
+            loop,
+            source: publicSource(adapter),
+            period: { id: resolved.period.id, label: resolved.period.label },
+            requestedPeriod: resolved.requestedPeriod,
+            fallback: resolved.fallback,
+            fallbackReason: resolved.fallbackReason,
+            notice: loaded.value.notice || null,
+            videos: exhausted && loop ? [] : unique,
+        };
+        if (metric) result.metric = metric;
+        return result;
+    } catch (err) {
+        console.error(`[${adapter.id}] ${resolved.period.id} page ${page} failed:`, err.message);
+        const raw = errorMessage(err);
+        noteSourceResult(adapter.id, false, raw);
+        const result = {
+            ok: false,
+            cached: false,
+            source: publicSource(adapter),
+            period: { id: resolved.period.id, label: resolved.period.label },
+            requestedPeriod: resolved.requestedPeriod,
+            fallback: resolved.fallback,
+            fallbackReason: resolved.fallback ? resolved.fallbackReason : null,
+            error: friendlyFailure(adapter.name, raw),
+            reason: failureReason(raw),
+            detail: raw,
+            hidden: sourceHidden(adapter.id),
+            videos: [],
+        };
+        if (metric) result.metric = metric;
+        return result;
+    }
 }
 
 async function fetchRanking(sourceId, requestedPeriod, options = {}) {
@@ -263,6 +410,9 @@ async function fetchRanking(sourceId, requestedPeriod, options = {}) {
         };
         if (metric) disabled.metric = metric;
         return disabled;
+    }
+    if (adapter.paged) {
+        return fetchPagedRanking(adapter, resolved, metric, normalizePage(options.page));
     }
     const cacheKey = rankingCacheKey(adapter.id, resolved.period.id, metric);
     const ttl = adapter.cacheTtlMs || mirrors.settings().cacheTtlMs;
@@ -384,6 +534,12 @@ async function resolvePlayback(sourceId, videoId, options = {}) {
     }
 }
 
+async function describeVideo(sourceId, videoId) {
+    const adapter = byId.get(sourceId);
+    if (!adapter || typeof adapter.describeVideo !== 'function' || !mirrors.enabledFor(adapter.id)) return null;
+    return adapter.describeVideo(String(videoId || ''));
+}
+
 async function lookupExternal(sourceId, videoId) {
     const adapter = byId.get(sourceId);
     if (!adapter || !adapter.lookupExternal) {
@@ -410,7 +566,10 @@ module.exports = {
     pageRanking,
     PAGE_SIZE,
     RANKING_MAX,
+    PAGE_CACHE_MAX,
+    resetRankingCache,
     resolvePlayback,
+    describeVideo,
     lookupExternal,
     rankingCacheKey,
     noteSourceResult,

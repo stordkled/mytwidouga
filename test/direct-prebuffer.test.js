@@ -22,6 +22,41 @@ test('connection and eligibility', () => {
     assert.equal(Logic.directPrebufferEligible({ sourceId: '85po', playback: { kind: 'embed', url: 'https://example/e' }, hls: false, needsProxy: false }), false);
 });
 
+test('mp4PrefixDecodable: moov before mdat is playable; mdat-first is not', () => {
+    const u32 = (n) => Uint8Array.of((n >>> 24) & 255, (n >>> 16) & 255, (n >>> 8) & 255, n & 255);
+    const box = (type, payload = new Uint8Array(0)) => {
+        const out = new Uint8Array(8 + payload.byteLength);
+        out.set(u32(out.byteLength), 0);
+        for (let i = 0; i < 4; i += 1) out[4 + i] = type.charCodeAt(i);
+        out.set(payload, 8);
+        return out;
+    };
+    const join = (...parts) => {
+        const out = new Uint8Array(parts.reduce((sum, part) => sum + part.byteLength, 0));
+        let at = 0;
+        for (const part of parts) {
+            out.set(part, at);
+            at += part.byteLength;
+        }
+        return out;
+    };
+    const mdatHead = (size) => {
+        const out = new Uint8Array(8);
+        out.set(u32(size), 0);
+        out.set([0x6d, 0x64, 0x61, 0x74], 4);
+        return out;
+    };
+    const ftyp = box('ftyp', Uint8Array.of(0x69, 0x73, 0x6f, 0x6d, 0, 0, 2, 0));
+    const moov = box('moov', new Uint8Array(32));
+    const free = box('free');
+    assert.equal(Pre.mp4PrefixDecodable(join(ftyp, free, mdatHead(109226253))), false);
+    assert.equal(Pre.mp4PrefixDecodable(join(ftyp, moov, mdatHead(1_000_000))), true);
+    assert.equal(Pre.mp4PrefixDecodable(join(ftyp, box('mdat', new Uint8Array(16)), moov)), true);
+    assert.equal(Pre.mp4PrefixDecodable(new Uint8Array(64)), null);
+    assert.equal(Pre.mp4PrefixDecodable(new Uint8Array(0)), null);
+    assert.equal(Pre.mp4PrefixDecodable(null), null);
+});
+
 test('byte budget uses bitrate when known, otherwise the default', () => {
     assert.equal(Logic.byteBudgetForSeconds({ capSeconds: 0 }), 0);
     assert.equal(
@@ -43,16 +78,17 @@ test('cap is reached from buffered ranges and the dwell threshold is 3s', () => 
     assert.equal(Logic.bufferedAheadSeconds([[0, 9.9]], 0), 9.9);
     assert.equal(Logic.capReached([[0, 9.9]], 0, 10), false);
     const normal = Logic.directPrebufferDecision({ currentIndex: 0, total: 8, dwellMs: 0, constrained: false });
-    assert.equal(normal.ahead, 3);
+    assert.equal(normal.ahead, 5);
     assert.equal(normal.capSeconds, 10);
-    assert.deepEqual(normal.actions.map((action) => action.action), ['cap', 'cap', 'cap', 'cap']);
+    assert.deepEqual(normal.actions.map((action) => action.action), ['cap', 'cap', 'cap', 'cap', 'cap', 'cap']);
     const stayed = Logic.directPrebufferDecision({ currentIndex: 0, total: 8, dwellMs: 2999, constrained: false });
     assert.equal(stayed.actions[0].action, 'cap');
     const promoted = Logic.directPrebufferDecision({ currentIndex: 0, total: 8, dwellMs: 3000, constrained: false });
     assert.deepEqual(promoted.actions[0], { index: 0, action: 'full' });
     assert.ok(promoted.actions.slice(1).every((action) => action.action === 'cap'));
     assert.equal(Logic.DIRECT_PREBUFFER_DWELL_MS, 3000);
-    assert.equal(Logic.DIRECT_PREBUFFER_AHEAD, 3);
+    assert.equal(Logic.DIRECT_PREBUFFER_AHEAD, 5);
+    assert.equal(Logic.DIRECT_PREBUFFER_AHEAD, Logic.PRELOAD_NEXT);
 });
 
 test('save-data keeps a single metadata prefetch and a swipe cancels the card that was left', () => {
@@ -67,9 +103,9 @@ test('save-data keeps a single metadata prefetch and a swipe cancels the card th
         currentIndex: 1, total: 8, dwellMs: 0, constrained: false, previousIndex: 0,
     });
     assert.deepEqual(swipe.actions[0], { index: 0, action: 'cancel' });
-    assert.deepEqual(swipe.actions.map((action) => action.index), [0, 1, 2, 3, 4]);
+    assert.deepEqual(swipe.actions.map((action) => action.index), [0, 1, 2, 3, 4, 5, 6]);
     assert.ok(swipe.actions.slice(1).every((action) => action.action === 'cap'));
-    // Swiping back onto a card that is still in the next-3 window limits it, it does not cancel it.
+    // Swiping back onto a card that is still in the next-5 window limits it, it does not cancel it.
     const back = Logic.directPrebufferDecision({
         currentIndex: 2, total: 8, dwellMs: 0, constrained: false, previousIndex: 3,
     });
@@ -77,27 +113,49 @@ test('save-data keeps a single metadata prefetch and a swipe cancels the card th
     assert.equal(back.actions.find((action) => action.index === 3).action, 'cap');
 });
 
-test('capFetch aborts the body once the budget is reached', async () => {
-    let pulls = 0;
-    let cancelled = false;
-    const stream = new ReadableStream({
+function endlessStream(state) {
+    return new ReadableStream({
         pull(controller) {
-            pulls += 1;
+            state.pulls += 1;
             controller.enqueue(new Uint8Array(8000));
         },
-        cancel() { cancelled = true; },
+        cancel() { state.cancelled = true; },
     });
+}
+
+test('capFetch aborts the body once the budget is reached', async () => {
+    // A 206 that sends more than the Range asked for is cut at the budget.
+    const state = { pulls: 0, cancelled: false };
     const bytes = await Pre.capFetch('https://cdn.example/a.mp4', {
         budget: 10000,
-        fetch: async () => new Response(stream, {
+        fetch: async () => new Response(endlessStream(state), {
+            status: 206,
+            headers: { 'content-type': 'video/mp4', 'content-range': 'bytes 0-9999/8000000' },
+        }),
+    });
+    assert.equal(bytes.byteLength, 10000);
+    assert.equal(bytes.contentLength, 8000000);
+    assert.equal(state.cancelled, true);
+    assert.ok(state.pulls <= 3, `read ${state.pulls} chunks`);
+    assert.equal(Pre.contentLengthFromHeaders({ get: (name) => (name === 'content-range' ? 'bytes 0-0/4242' : '') }, 206), 4242);
+});
+
+test('a server that ignores Range (200) is not prebuffered and its body is cancelled', async () => {
+    const state = { pulls: 0, cancelled: false };
+    const bytes = await Pre.capFetch('https://cdn.example/a.mp4', {
+        budget: 10000,
+        fetch: async () => new Response(endlessStream(state), {
             status: 200,
             headers: { 'content-type': 'video/mp4', 'content-length': '8000000' },
         }),
     });
-    assert.equal(bytes.byteLength, 10000);
-    assert.equal(cancelled, true);
-    assert.ok(pulls <= 3, `read ${pulls} chunks`);
-    assert.equal(Pre.contentLengthFromHeaders({ get: (name) => (name === 'content-range' ? 'bytes 0-0/4242' : '') }, 206), 4242);
+    assert.equal(bytes, null);
+    assert.equal(state.cancelled, true);
+    assert.ok(state.pulls <= 2, `read ${state.pulls} chunks`);
+    const probe = await Pre.probeRange('https://cdn.example/a.mp4', {
+        fetch: async () => new Response(endlessStream({ pulls: 0 }), { status: 200, headers: { 'content-length': '8000000' } }),
+    });
+    assert.deepEqual(probe, { total: 8000000, ranged: false });
 });
 
 function fakeMedia() {
@@ -137,9 +195,11 @@ function harness(durationSec = 0) {
     const session = Pre.createSession({
         fetch: async (url, init) => {
             calls.push({ url: String(url), range: init.headers.Range, signal: init.signal });
-            return new Response(new Uint8Array(4000), {
+            // A CDN that honors the Range it is asked for.
+            const [, from, to] = /^bytes=(\d+)-(\d+)$/.exec(init.headers.Range).map(Number);
+            return new Response(new Uint8Array(to - from + 1), {
                 status: 206,
-                headers: { 'content-range': 'bytes 0-3999/9000000', 'content-type': 'video/mp4' },
+                headers: { 'content-range': `bytes ${from}-${to}/9000000`, 'content-type': 'video/mp4' },
             });
         },
         createObjectURL: () => `blob:${blobs += 1}`,
@@ -167,19 +227,21 @@ function harness(durationSec = 0) {
     };
 }
 
-test('the next 3 cards are capped and the current card is not fetched', async () => {
+test('the next 5 cards are capped and the current card is not fetched', async () => {
     const { calls, medias, sync } = harness(0);
     const decision = Logic.directPrebufferDecision({ currentIndex: 0, total: 8, dwellMs: 0, constrained: false });
     await sync(decision, 0);
-    assert.equal(calls.length, 3);
+    assert.equal(calls.length, 5);
     assert.deepEqual(calls.map((call) => call.url), [
         'https://cdn.example/1.mp4',
         'https://cdn.example/2.mp4',
         'https://cdn.example/3.mp4',
+        'https://cdn.example/4.mp4',
+        'https://cdn.example/5.mp4',
     ]);
     const budget = Logic.byteBudgetForSeconds({ capSeconds: 10 });
     for (const call of calls) assert.equal(call.range, `bytes=0-${budget - 1}`);
-    for (const index of [1, 2, 3]) {
+    for (const index of [1, 2, 3, 4, 5]) {
         assert.match(medias[index].src, /^blob:/);
         assert.equal(medias[index].preload, 'auto');
         assert.equal(Logic.warmDirectSrc({ blobUrl: medias[index].src, promoted: false }, medias[index].src), medias[index].src);
@@ -280,10 +342,15 @@ test('a playing element stops extra buffering at the cap until it is promoted', 
 });
 
 test('main.js starts the direct cap with the feed and keeps the Pornhub offset', () => {
-    const main = fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8');
+    // The git index is LF; a Windows working tree may be CRLF. Match the
+    // committed text so the \n in the patterns below holds on both.
+    const main = fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8').replace(/\r\n/g, '\n');
     assert.match(main, /primeDirectPrebuffer\(0\)/);
     assert.match(main, /primeDirectPrebuffer\(index, Logic\.DIRECT_PREBUFFER_DWELL_MS\)/);
-    assert.match(main, /if \(directFeedActive\(\)\) \{\n\s+primeDirectPrebuffer\(index\);\n\s+return;\n\s+\}/);
+    // Ranking feeds: only the capped prebuffer (no uncapped iframe ahead).
+    assert.match(main, /if \(prebufferFeedActive\(\)\) \{\n\s+primeDirectPrebuffer\(index\);\n\s+return;\n\s+\}/);
+    // Ahead preloads wait for the card on screen to start.
+    assert.match(main, /afterCurrentStarts\(card, index, \(\) => preloadAhead\(index\)\)/);
     assert.match(main, /sourceId === 'pornhub' && offset > 0/);
     assert.match(main, /holdsWarmMedia\(card, mode, playback\)/);
     assert.match(main, /else pauseRetainedCard\(other\)/);

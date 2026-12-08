@@ -152,7 +152,13 @@ test('upstream 403 -> real resolve -> embed fallback initializes the player at 5
     await servePornhubEmbed({ method: 'GET' }, response, new URL(frame.src, 'http://app.test'));
     assert.equal(response.status, 200);
     assert.match(response.headers['Content-Security-Policy'], /script-src 'self' https:\/\/cdn\.jsdelivr\.net/);
-    assert.match(response.headers['Content-Security-Policy'], /media-src 'self' blob:; connect-src 'self';/);
+    assert.match(response.headers['Content-Security-Policy'], /https:\/\/www\.googletagmanager\.com/);
+    assert.match(response.headers['Content-Security-Policy'], /https:\/\/\*\.google-analytics\.com/);
+    assert.match(response.headers['Content-Security-Policy'], /https:\/\/\*\.analytics\.google\.com/);
+    assert.match(response.headers['Content-Security-Policy'], /media-src 'self' blob:/);
+    assert.match(response.headers['Content-Security-Policy'], /connect-src 'self'/);
+    assert.match(response.body, /gtag\/js\?id=G-11RVCML8E3/);
+    assert.match(response.body, /gtag\('config', 'G-11RVCML8E3'\)/);
     assert.equal(response.headers['Cache-Control'], 'no-store');
     assert.doesNotMatch(response.body, /untrustedUpstreamCode|flashvars/, 'never execute upstream HTML/scripts on the app origin');
     const { media, config, fire } = player(response.body);
@@ -248,7 +254,11 @@ test('FULL_PROXY=0 embed skips relay-dependent files and plays a direct candidat
     for (const directive of ['media-src', 'connect-src']) {
         assert.match(csp.split('; ').find((part) => part.startsWith(directive)), /https:\/\/\*\.phncdn\.com/);
     }
-    assert.equal(csp.split('; ').find((part) => part.startsWith('script-src')), "script-src 'self' https://cdn.jsdelivr.net");
+    const scriptSrc = csp.split('; ').find((part) => part.startsWith('script-src'));
+    assert.match(scriptSrc, /^script-src 'self' https:\/\/cdn\.jsdelivr\.net/);
+    assert.match(scriptSrc, /https:\/\/www\.googletagmanager\.com/);
+    assert.match(csp, /https:\/\/\*\.google-analytics\.com/);
+    assert.match(csp, /https:\/\/\*\.analytics\.google\.com/);
     assert.doesNotMatch(response.body, /\/proxy\/media|untrustedUpstreamCode/);
     const { media, config, fire } = player(response.body);
     assert.equal(config.url, directUrl);

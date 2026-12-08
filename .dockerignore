@@ -12,3 +12,4 @@ docker-compose.yml
 Caddyfile
 README.md
 test
+data/*.jsonl

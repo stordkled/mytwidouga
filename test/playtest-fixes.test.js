@@ -6,6 +6,7 @@ process.env.SOURCE_ENABLED_TWIHOZON = '1';
 // Shipped config also disables these. Turn them back on so failure-hiding
 // and ranking tests still exercise the adapters.
 process.env.SOURCE_ENABLED_PORNHUB = '1';
+process.env.SOURCE_ENABLED_85PO = '1';
 process.env.SOURCE_ENABLED_TOKYOMOTION = '1';
 
 const test = require('node:test');
@@ -194,15 +195,15 @@ test('twikeep ranking cache is per metric and /api/videos?metric= reaches the up
 test('server.js passes ?metric= to the ranking', () => {
     const server = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
     assert.match(server, /searchParams\.get\('metric'\)/);
-    assert.match(server, /fetchRanking\(sourceId, period, \{ metric \}\)/);
+    assert.match(server, /fetchRanking\(sourceId, period, \{ metric, page \}\)/);
 });
 
 // ---- 4b / 6. Client decisions (src/feed-logic.js) -------------------------
 
-// Same order as the registry: Pornhub, 85po, hidden twivideo, TwiKeep, ...
+// Same order as the registry: 85po, Pornhub, hidden twivideo, TwiKeep, ...
 const SOURCES = [
-    { id: 'pornhub', name: 'Pornhub', hidden: false },
     { id: '85po', name: '85po', hidden: false },
+    { id: 'pornhub', name: 'Pornhub', hidden: false },
     { id: 'twivideo', name: 'TWIVIDEO', hidden: true },
     { id: 'twikeep', name: 'TwiKeep', hidden: false },
     { id: 'tokyomotion', name: 'TokyoMotion', hidden: false },
@@ -221,8 +222,8 @@ test('automatic source switching skips hidden and already-failed sources and sto
     const allHidden = SOURCES.map((source) => ({ ...source, hidden: true }));
     assert.equal(Logic.fallbackSource(allHidden, 'pornhub', new Set()), null);
     assert.equal(Logic.barSources(allHidden, 'pornhub').length, 5, 'the bar still lets the user pick one by hand');
-    assert.deepEqual(Logic.barSources(SOURCES, 'twivideo').map((source) => source.id), ['pornhub', '85po', 'twivideo', 'twikeep', 'tokyomotion']);
-    assert.deepEqual(Logic.barSources(SOURCES, 'pornhub').map((source) => source.id), ['pornhub', '85po', 'twikeep', 'tokyomotion']);
+    assert.deepEqual(Logic.barSources(SOURCES, 'twivideo').map((source) => source.id), ['85po', 'pornhub', 'twivideo', 'twikeep', 'tokyomotion']);
+    assert.deepEqual(Logic.barSources(SOURCES, 'pornhub').map((source) => source.id), ['85po', 'pornhub', 'twikeep', 'tokyomotion']);
 });
 
 test('every source hidden: the bar offers all of them, whichever one is current', () => {
@@ -255,12 +256,12 @@ test('a browser with no saved source, or a removed/hidden one, opens on 85po', (
     assert.equal(Logic.initialSource([], null), null);
     assert.equal(Logic.initialSource(null, null), null);
 
-    // With the adapters enabled for this file, the registry still starts
-    // Pornhub, 85po. A browser with nothing saved opens on 85po anyway.
+    // With the adapters enabled for this file, the registry starts with
+    // 85po, then Pornhub. A browser with nothing saved opens on 85po.
     sources.resetFailures();
     const offeredByServer = Logic.barSources(sources.list(), undefined);
-    assert.equal(offeredByServer[0].id, 'pornhub');
-    assert.equal(offeredByServer[1].id, '85po');
+    assert.equal(offeredByServer[0].id, '85po');
+    assert.equal(offeredByServer[1].id, 'pornhub');
     assert.equal(Logic.initialSource(offeredByServer, null).id, '85po');
 
     const main = fs.readFileSync(path.join(__dirname, '..', 'src', 'main.js'), 'utf8');

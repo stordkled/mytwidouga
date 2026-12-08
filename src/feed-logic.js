@@ -13,9 +13,18 @@
         return url;
     }
 
+    // Ahead-card preload depth (see "Ahead-card prebuffer" below). Declared
+    // here because the infinite scroll depends on it.
+    const PRELOAD_NEXT = 5;
     // Infinite scroll: fetch the next page once the viewer is this close to
-    // the end of the feed, unless one is already on its way.
-    const LOAD_MORE_AHEAD = 3;
+    // the end of the feed, unless one is already on its way. It has to start
+    // before the PRELOAD_NEXT window reaches the last card (index total - 6),
+    // with a few swipes of margin for the page request, so the window never
+    // shrinks at a page boundary while the board has more videos.
+    const LOAD_MORE_MARGIN = 3;
+    const LOAD_MORE_AHEAD = PRELOAD_NEXT + LOAD_MORE_MARGIN;
+    // How many already-seen 85po videos to append each time the catalog loops.
+    const LOOP_CHUNK = 24;
 
     function shouldLoadMore({ index, total, hasMore, loading }) {
         if (!hasMore || loading) return false;
@@ -46,6 +55,22 @@
     // the server no longer has (a removed source) or a hidden one falls
     // through to the default instead of failing.
     const DEFAULT_SOURCE_ID = '85po';
+    // Before explicit picks were recorded, the feed that got stored for a
+    // browser that never chose a site was Pornhub: it was first in the
+    // switcher and, while 85po was disabled, the only offered source.
+    const LEGACY_IMPLICIT_SOURCE_ID = 'pornhub';
+
+    // `explicit` is true only after the user picks a site (bar, swipe, keys).
+    // A stored Pornhub with no such pick is the old automatic default and
+    // must not keep the top page off 85po. Any other stored id was a switch
+    // away from that default, so it stays. `clear` means drop the stored id.
+    function migrateSavedSource(savedId, explicit) {
+        const saved = savedId ? String(savedId) : '';
+        if (!saved) return { id: '', clear: false };
+        if (explicit) return { id: saved, clear: false };
+        if (saved === LEGACY_IMPLICIT_SOURCE_ID) return { id: '', clear: true };
+        return { id: saved, clear: false };
+    }
 
     function initialSource(offered, savedId) {
         const list = offered || [];
@@ -264,24 +289,419 @@
         return offset === 2 ? 'metadata' : 'none';
     }
 
-    // ---- Direct prebuffer (85po MP4, no relay) ----------------------------
-    // The next few cards of a direct file are fetched only far enough to
-    // start instantly. The byte budget is "about N seconds": bitrate from
-    // duration and Content-Length when both are known, otherwise a default.
-    // Save-Data and slow connections skip that fetch and load metadata for
-    // the single next card. See src/direct-prebuffer.js for the browser cap
-    // and its tradeoffs. This does not apply to relayed or HLS media.
-    const DIRECT_PREBUFFER_AHEAD = 3;
+    // 85po progressive MP4s cannot be preloaded with fetch() (the CDN
+    // answers without CORS). The next HIDDEN_VIDEO_PRELOAD_AHEAD cards
+    // are warmed with a hidden <video preload="auto"> instead, the same
+    // load path as playback. Other sources keep the capped fetch of
+    // PRELOAD_NEXT cards. This preload never goes through the media relay.
+    const HIDDEN_VIDEO_PRELOAD_AHEAD = 2;
+
+    function hiddenVideoPreloadDistance(cardIndex, currentIndex) {
+        const distance = cardIndex - currentIndex;
+        return distance >= 1 && distance <= HIDDEN_VIDEO_PRELOAD_AHEAD;
+    }
+
+    function usesHiddenVideoPreload(info) {
+        return Boolean(info && info.strategy === 'element');
+    }
+
+    // The describe() payload for an eligible 85po file: the CDN URL
+    // playback will use, never a relay path.
+    function hiddenVideoTarget(playback, { durationSec, startSec } = {}) {
+        if (!playback || !playback.url) return null;
+        return {
+            url: playback.url,
+            fetchUrl: playback.url,
+            kind: 'file',
+            relaySlot: false,
+            strategy: 'element',
+            durationSec: durationSec > 0 ? durationSec : 0,
+            startSec: startSec > 0 ? startSec : 0,
+            eligible: true,
+        };
+    }
+
+    // ---- Ahead-card prebuffer (next 5 cards, ~10 s each) -------------------
+    // The next PRELOAD_NEXT cards are fetched only far enough to start
+    // instantly. For a progressive file the byte budget is "about N
+    // seconds": bitrate from duration and Content-Length when both are
+    // known, otherwise a default. For HLS only the playlist and the first
+    // segments covering N seconds are fetched. The connection decides how
+    // much of that happens (preloadPolicy). See src/direct-prebuffer.js for
+    // the browser side and its tradeoffs. PRELOAD_NEXT (5) is declared at
+    // the top of this module.
+    const DIRECT_PREBUFFER_AHEAD = PRELOAD_NEXT;
     const DIRECT_PREBUFFER_SECONDS = 10;
     const DIRECT_PREBUFFER_DWELL_MS = 3000;
     const DIRECT_PREBUFFER_BITRATE = 1500000;
     const DIRECT_PREBUFFER_HEADER_BYTES = 64 * 1024;
+
+    // Ahead fetches at once (nearest card first). Relay-backed files take a
+    // relay slot each, so they go one at a time.
+    const PRELOAD_CONCURRENCY = 2;
+    const PRELOAD_RELAY_CONCURRENCY = 1;
+    // Memory: one card's share, all blobs together, and the smallest prefix
+    // worth keeping when the total is nearly used up. The total holds a full
+    // share for every ahead card plus the card on screen (whose prefix lives
+    // until the handoff to its full URL), so a card that fits its own share
+    // is never squeezed out by the ones before it.
+    const PRELOAD_MAX_CARD_BYTES = 8 * 1024 * 1024;
+    const PRELOAD_MAX_BYTES = (PRELOAD_NEXT + 1) * PRELOAD_MAX_CARD_BYTES;
+    const PRELOAD_MIN_BYTES = 256 * 1024;
+    // The card on screen counts as started once it plays, holds
+    // HAVE_ENOUGH_DATA, or has this much buffered ahead.
+    const PRELOAD_GATE_SECONDS = 3;
+    // A relayed file's prefix is fetched from the media origin with
+    // `prefix=1`: the relay serves it from a separate one-per-viewer pool
+    // (bounded Range, no queue), so it never takes one of the viewer's
+    // stream slots and never queues the playing video's seeks. These stay
+    // for reporting the server's stream limits.
+    const DEFAULT_PROXY_STREAMS_PER_CLIENT = 2;
+    // A safety net only: the ~10 s window (EXTINF durations) and the
+    // per-card byte cap decide how much is fetched. This stops a playlist
+    // with near-zero EXTINF values from listing hundreds of segments. It is
+    // high enough for one-second (and half-second) segments to cover 10 s.
+    const HLS_PRELOAD_MAX_SEGMENTS = 30;
 
     function connectionConstrained(conn) {
         if (!conn || typeof conn !== 'object') return false;
         if (conn.saveData === true) return true;
         const type = String(conn.effectiveType || '').toLowerCase();
         return type === 'slow-2g' || type === '2g' || type === '3g';
+    }
+
+    // How much ahead-card preloading a connection gets. `conn` is
+    // navigator.connection or anything shaped like it (null when the browser
+    // has no Network Information API: full preloading).
+    //   saveData        -> nothing at all
+    //   slow-2g / 2g    -> metadata for the next card only
+    //   3g              -> ~10 s for the next 2 cards, one at a time
+    //   otherwise       -> ~10 s for the next PRELOAD_NEXT cards
+    function preloadPolicy(conn) {
+        const full = { mode: 'cap', ahead: PRELOAD_NEXT, concurrency: PRELOAD_CONCURRENCY, reason: 'default' };
+        if (!conn || typeof conn !== 'object') return full;
+        if (conn.saveData === true) return { mode: 'none', ahead: 0, concurrency: 0, reason: 'save-data' };
+        const type = String(conn.effectiveType || '').toLowerCase();
+        if (type === 'slow-2g' || type === '2g') return { mode: 'metadata', ahead: 1, concurrency: 1, reason: type };
+        if (type === '3g') return { mode: 'cap', ahead: 2, concurrency: 1, reason: type };
+        return { ...full, reason: type || 'default' };
+    }
+
+    // The warm iframe for the next embed card is a full autoplaying player,
+    // so it follows the same policy: never on Save-Data or 2g.
+    function embedPreloadAllowed(policy) {
+        const plan = policy || preloadPolicy(null);
+        return plan.mode === 'cap' && Number(plan.ahead) >= 1;
+    }
+
+    // Relay slots one viewer may hold at once: the smaller of the global and
+    // the per-viewer limit.
+    function relayStreamsPerViewer({ maxProxyStreams, maxProxyStreamsPerClient } = {}) {
+        const global = Number(maxProxyStreams);
+        const raw = Number(maxProxyStreamsPerClient);
+        const perClient = raw > 0 ? raw : DEFAULT_PROXY_STREAMS_PER_CLIENT;
+        return global > 0 ? Math.min(global, perClient) : 0;
+    }
+
+    function preloadPolicyKey(policy) {
+        const plan = policy || preloadPolicy(null);
+        return `${plan.mode}:${plan.ahead}:${plan.concurrency}`;
+    }
+
+    // Ahead preloads wait for the card on screen (see PRELOAD_GATE_SECONDS).
+    // A <video> counts once it can actually play: HAVE_ENOUGH_DATA, or
+    // playing (not seeking) with HAVE_FUTURE_DATA, or decodable with
+    // PRELOAD_GATE_SECONDS buffered. currentTime alone proves nothing: the
+    // start-offset seek (Pornhub 5 s) moves it before any media arrived.
+    // An iframe `load` only proves the embed page loaded, not its video:
+    //   - embedMedia (the same-origin /embed/pornhub page's <video>, read
+    //     through contentDocument) passes the same test as a card's video;
+    //   - a cross-origin player cannot be seen. A load (or time since it)
+    //     says nothing about its video, so the gate stays shut: ahead
+    //     preloads never compete with an embed that has not started.
+    // Never before embedLoaded (the iframe of the current src has loaded).
+    function mediaGateOpen({ paused, seeking, readyState, bufferedAhead } = {}) {
+        const state = Number(readyState) || 0;
+        if (state >= 4) return true;
+        if (!paused && !seeking && state >= 3) return true;
+        return state >= 2 && bufferedAhead >= PRELOAD_GATE_SECONDS;
+    }
+
+    function preloadGateOpen({
+        embedded, embedLoaded, embedMedia, paused, seeking, readyState, bufferedAhead,
+    } = {}) {
+        if (embedded) {
+            if (!embedLoaded) return false;
+            if (embedMedia && typeof embedMedia === 'object') return mediaGateOpen(embedMedia);
+            return false;
+        }
+        return mediaGateOpen({ paused, seeking, readyState, bufferedAhead });
+    }
+
+    // After the gate opened, must ahead preloads give the network back to
+    // the card on screen? Yes while it seeks to a spot without
+    // PRELOAD_GATE_SECONDS buffered, or while it is meant to play but
+    // cannot (rebuffering: readyState below HAVE_FUTURE_DATA). Background
+    // fetches would share the connection with its requests (one HTTP/2
+    // connection, or a FIFO connection pool), so they are stopped and the
+    // gate closes until preloadGateOpen holds again.
+    function preloadMustYield({ paused = true, seeking, readyState, bufferedAhead } = {}) {
+        const state = Number(readyState) || 0;
+        const ahead = Number(bufferedAhead) || 0;
+        if (seeking) return ahead < PRELOAD_GATE_SECONDS;
+        if (paused) return false;
+        return state < 3;
+    }
+
+    // ---- Relay URLs --------------------------------------------------------
+    // One builder for the player and the preloads, so both hit the same
+    // media host (MEDIA_ORIGIN, sent as playback.mediaOrigin) and the
+    // preloaded bytes are the ones the player asks for.
+    function relayOriginFrom(config) {
+        const origin = config && config.mediaOrigin;
+        return typeof origin === 'string' && /^https?:\/\/[^/?#\s]+$/.test(origin) ? origin : '';
+    }
+
+    function relayUrl(origin, kind, sourceId, url) {
+        if (!url) return '';
+        const route = kind === 'playlist' ? 'playlist' : 'media';
+        return `${origin || ''}/proxy/${route}?source=${encodeURIComponent(sourceId)}&url=${encodeURIComponent(url)}`;
+    }
+
+    // The same relay URL marked as an ahead-card prefix (see lib/proxy.js).
+    function relayPrefixUrl(url) {
+        return url ? `${url}&prefix=1` : '';
+    }
+
+    // A relay playlist (/proxy/playlist) whose opening `seconds` of segments
+    // the relay serves itself, cacheable (lib/proxy.js rewritePlaylist
+    // headSeconds). For a native-only HLS player whose CDN segments are
+    // no-store: it warms and then plays this URL. '' for any other URL.
+    function relayHeadPlaylistUrl(url, seconds) {
+        const head = Math.ceil(Number(seconds) || 0);
+        if (!url || !(head > 0) || /[?&]head=/.test(url)) return '';
+        if (!/\/proxy\/playlist\?/.test(url)) return '';
+        return `${url}&head=${head}`;
+    }
+
+    // What an ahead card would fetch for the ladder step it will start on
+    // (`mode`), or null when it is not prebuffered:
+    //   direct file        -> the CDN URL, capped to a blob
+    //   direct HLS         -> the CDN playlist + first segments
+    //   playlist-proxy HLS -> the relay playlist (media origin) + first segments
+    //   proxy file         -> the relay URL (media origin), capped to a blob,
+    //                         fetched as a relay prefix (fetchUrl), one at a time
+    //   proxy HLS          -> the full relay playlist + first segments, using
+    //                         the relay's separate HLS preload pool
+    //   embed              -> an iframe cannot be capped at 10 s
+    // `url` is what the player will play (the blob is matched against it);
+    // `fetchUrl` is what the preload requests.
+    function preloadTarget({
+        mode, playback, sourceId, hls, needsProxy, origin,
+    } = {}) {
+        if (!playback || !playback.url || playback.kind === 'embed' || playback.kind === 'resolve') return null;
+        if (mode === 'direct') {
+            if (needsProxy) return null;
+            return { url: playback.url, fetchUrl: playback.url, kind: hls ? 'hls' : 'file', relaySlot: false };
+        }
+        if (mode === 'playlist-proxy') {
+            if (!hls) return null;
+            const url = relayUrl(origin, 'playlist', sourceId, playback.url);
+            return { url, fetchUrl: url, kind: 'hls', relaySlot: false };
+        }
+        if (mode === 'proxy') {
+            const url = relayUrl(origin, 'media', sourceId, playback.url);
+            return { url, fetchUrl: hls ? url : relayPrefixUrl(url), kind: hls ? 'hls' : 'file', relaySlot: true };
+        }
+        return null;
+    }
+
+    // ---- HLS: first segments only -----------------------------------------
+    function absoluteUrl(uri, base) {
+        try {
+            return new URL(uri, base).href;
+        } catch {
+            return /^https?:\/\//i.test(uri) ? uri : '';
+        }
+    }
+
+    function attributeOf(line, name) {
+        const match = new RegExp(`${name}=(?:"([^"]*)"|([^,]*))`, 'i').exec(line);
+        return match ? (match[1] != null ? match[1] : match[2]) : '';
+    }
+
+    // "<length>[@<offset>]" (EXT-X-BYTERANGE, EXT-X-MAP BYTERANGE) -> the
+    // Range header hls.js sends for it, or null when it is unusable. A
+    // missing offset continues from `fallbackOffset`.
+    function hlsByteRange(value, fallbackOffset) {
+        const match = /^\s*(\d+)(?:@(\d+))?\s*$/.exec(String(value == null ? '' : value));
+        if (!match) return null;
+        const length = Number(match[1]);
+        const offset = match[2] != null ? Number(match[2]) : fallbackOffset;
+        if (!(length > 0) || !Number.isSafeInteger(offset) || offset < 0) return null;
+        return { offset, length, header: `bytes=${offset}-${offset + length - 1}` };
+    }
+
+    // What to fetch from one playlist so that about `seconds` of media from
+    // `startSec` on is cached: { variant } for a master playlist (the first
+    // variant, which is where hls.js starts), { urls, requests, seconds }
+    // for a media playlist (init segment, then the segments overlapping the
+    // window), or null when nothing safe can be picked. `requests` pairs
+    // each URL with the Range it is read with: byte-range playlists
+    // (EXT-X-BYTERANGE) name slices of one file, and only those slices are
+    // fetched, never the whole file.
+    function hlsPreloadPlan(text, baseUrl, { seconds, startSec, maxSegments } = {}) {
+        const body = String(text || '');
+        if (!body.startsWith('#EXTM3U')) return null;
+        const want = seconds > 0 ? seconds : DIRECT_PREBUFFER_SECONDS;
+        const from = startSec > 0 ? startSec : 0;
+        const limit = maxSegments > 0 ? maxSegments : HLS_PRELOAD_MAX_SEGMENTS;
+        const lines = body.split(/\r?\n/).map((line) => line.trim());
+        for (let i = 0; i < lines.length; i += 1) {
+            if (!/^#EXT-X-STREAM-INF/i.test(lines[i])) continue;
+            for (let j = i + 1; j < lines.length; j += 1) {
+                if (!lines[j]) continue;
+                if (lines[j].startsWith('#')) continue;
+                const variant = absoluteUrl(lines[j], baseUrl);
+                return variant ? { variant } : null;
+            }
+            return null;
+        }
+        // Media segments picked, and every request in fetch order: each
+        // EXT-X-MAP (init segment) goes in just before the first picked
+        // segment it applies to, so an init file that only a later segment
+        // (after a discontinuity, outside the window) uses is never fetched.
+        const picked = [];
+        const requests = [];
+        const mapsTaken = new Set();
+        // The EXT-X-MAP in effect for the next segment; { invalid: true }
+        // when it cannot be fetched (only fatal if a picked segment uses it).
+        let map = null;
+        let pending = null;
+        let pendingRange = null;
+        // Where the last slice of each file ended, for "<length>" without @.
+        const nextOffset = new Map();
+        let at = 0;
+        let lastEnd = 0;
+        for (const line of lines) {
+            if (!line) continue;
+            if (/^#EXT-X-MAP/i.test(line)) {
+                const uri = attributeOf(line, 'URI');
+                const url = uri ? absoluteUrl(uri, baseUrl) : '';
+                const raw = attributeOf(line, 'BYTERANGE');
+                let range = '';
+                let usable = Boolean(url);
+                if (usable && raw) {
+                    const slice = hlsByteRange(raw, 0);
+                    if (slice) range = slice.header;
+                    else usable = false;
+                }
+                map = usable ? { url, range } : { invalid: true };
+                continue;
+            }
+            const inf = /^#EXTINF:\s*([\d.]+)/i.exec(line);
+            if (inf) {
+                pending = Number(inf[1]) || 0;
+                continue;
+            }
+            const byterange = /^#EXT-X-BYTERANGE:\s*(.*)$/i.exec(line);
+            if (byterange) {
+                pendingRange = byterange[1];
+                continue;
+            }
+            if (line.startsWith('#')) continue;
+            if (pending == null) {
+                pendingRange = null;
+                continue;
+            }
+            const url = absoluteUrl(line, baseUrl);
+            let range = '';
+            if (pendingRange != null) {
+                const key = url || line;
+                const slice = hlsByteRange(pendingRange, nextOffset.has(key) ? nextOffset.get(key) : NaN);
+                if (!slice) return null;
+                nextOffset.set(key, slice.offset + slice.length);
+                range = slice.header;
+            }
+            pendingRange = null;
+            const start = at;
+            const end = at + pending;
+            at = end;
+            pending = null;
+            if (end <= from) continue;
+            if (start >= from + want) break;
+            if (!url) return null;
+            if (map) {
+                if (map.invalid) return null;
+                const key = `${map.url} ${map.range}`;
+                if (!mapsTaken.has(key)) {
+                    mapsTaken.add(key);
+                    // init: no media time of its own (see warmHls).
+                    requests.push({ url: map.url, range: map.range, init: true });
+                }
+            }
+            const segment = { url, range };
+            picked.push(segment);
+            requests.push(segment);
+            lastEnd = end;
+            if (picked.length >= limit) break;
+        }
+        if (picked.length === 0) return null;
+        return {
+            urls: requests.map((request) => request.url),
+            requests,
+            segments: picked.length,
+            // Media seconds from `startSec` that the picked segments hold.
+            seconds: Math.max(0, lastEnd - from),
+        };
+    }
+
+    // Bytes to fetch for one ahead file: about the first `capSeconds` of it
+    // (the Range starts at byte 0). The start offset (Pornhub 5 s) is a
+    // playback position applied on play, not part of the preload limit, so
+    // it never widens the budget (`startSec` is accepted and ignored).
+    // Never more than one card's share, and only what is left of the total.
+    // 0 means "skip": the remaining room is too small to be worth a blob.
+    function preloadByteBudget({
+        durationSec, contentLength, capSeconds, usedBytes, maxBytes, maxCardBytes, defaultBitrate,
+    } = {}) {
+        const cap = Number(capSeconds);
+        if (!(cap > 0)) return 0;
+        const perCard = maxCardBytes > 0 ? maxCardBytes : PRELOAD_MAX_CARD_BYTES;
+        const total = maxBytes > 0 ? maxBytes : PRELOAD_MAX_BYTES;
+        const want = Math.min(
+            byteBudgetForSeconds({ durationSec, contentLength, capSeconds: cap, defaultBitrate }),
+            perCard
+        );
+        const room = Math.max(0, total - (usedBytes > 0 ? usedBytes : 0));
+        if (room >= want) return want;
+        return room >= PRELOAD_MIN_BYTES ? room : 0;
+    }
+
+    // The most one ahead fetch may ask for before its file size is known:
+    // one card's share, or what is left of the total. A relayed prefix asks
+    // for this and stops reading at preloadByteBudget once the response's
+    // Content-Range names the size. 0 when too little room is left.
+    function preloadByteCeiling({ usedBytes, maxBytes, maxCardBytes } = {}) {
+        const perCard = maxCardBytes > 0 ? maxCardBytes : PRELOAD_MAX_CARD_BYTES;
+        const total = maxBytes > 0 ? maxBytes : PRELOAD_MAX_BYTES;
+        const room = Math.max(0, total - (usedBytes > 0 ? usedBytes : 0));
+        if (room >= perCard) return perCard;
+        return room >= PRELOAD_MIN_BYTES ? room : 0;
+    }
+
+    // A prefix blob seeked to its start offset (Pornhub 5 s) that ends
+    // before that point never gets a frame. Once the blob is fully read
+    // (network idle) with metadata but no data at currentTime, the step
+    // can fail at once instead of waiting out the prefix timeout.
+    function prefixShort({ readyState, networkState, currentTime, bufferedEnd } = {}) {
+        const state = Number(readyState) || 0;
+        if (state < 1 || state >= 2) return false;
+        // 1 = NETWORK_IDLE: the whole blob has been read.
+        if (Number(networkState) !== 1) return false;
+        const at = Number(currentTime) || 0;
+        const end = Number(bufferedEnd) || 0;
+        return at > 0 && end <= at;
     }
 
     function parseClock(value) {
@@ -322,13 +742,20 @@
         return ranges;
     }
 
-    // Seconds of media already buffered at or after currentTime.
+    // A range that starts this little after currentTime still counts as the
+    // one playback is in (decoders round range starts).
+    const BUFFER_JOIN_SECONDS = 0.1;
+
+    // Seconds the element can play from currentTime without the network:
+    // only the buffered range playback is in. Data past a gap (0-10 s and
+    // 20-40 s buffered, currentTime 15) does not count: playback at 15 s
+    // needs new bytes now.
     function bufferedAheadSeconds(buffered, currentTime) {
         const at = Number.isFinite(currentTime) ? currentTime : 0;
         let ahead = 0;
         for (const [start, end] of bufferedRanges(buffered)) {
-            if (!(end > start) || end <= at) continue;
-            ahead += end - Math.max(start, at);
+            if (!(end > start) || end <= at || start > at + BUFFER_JOIN_SECONDS) continue;
+            ahead = Math.max(ahead, end - Math.max(start, at));
         }
         return ahead;
     }
@@ -338,13 +765,22 @@
         return bufferedAheadSeconds(buffered, currentTime) >= capSeconds;
     }
 
-    // 'full' after the viewer has stayed, 'cap' until then, 'metadata' on a
-    // slow link, 'cancel' for a card the swipe left outside the window.
-    function directPrebufferDecision({ currentIndex, total, dwellMs, constrained, previousIndex } = {}) {
+    // For the current card: 'full' after the viewer has stayed, 'cap' until
+    // then. For each ahead card (nearest first): 'cap' (~10 s), 'metadata'
+    // on a slow link, or 'hold' while the current card has not started
+    // (keep what is buffered, fetch nothing new). 'cancel' is the card the
+    // swipe left outside the window. `policy` comes from preloadPolicy();
+    // the older `constrained` flag means the 2g policy. `started` defaults
+    // to true.
+    function directPrebufferDecision({ currentIndex, total, dwellMs, constrained, previousIndex, policy, started } = {}) {
         const index = Number.isInteger(currentIndex) && currentIndex >= 0 ? currentIndex : 0;
         const count = Number.isInteger(total) && total > 0 ? total : 0;
-        const slow = Boolean(constrained);
-        const aheadCount = slow ? 1 : DIRECT_PREBUFFER_AHEAD;
+        const plan = policy && typeof policy === 'object'
+            ? policy
+            : (constrained ? { mode: 'metadata', ahead: 1, concurrency: 1 } : preloadPolicy(null));
+        const capping = plan.mode === 'cap';
+        const slow = !capping;
+        const aheadCount = Math.max(0, Math.min(PRELOAD_NEXT, Math.floor(Number(plan.ahead) || 0)));
         const ahead = [];
         for (let offset = 1; offset <= aheadCount; offset += 1) {
             const next = index + offset;
@@ -358,13 +794,18 @@
         let currentAction = 'full';
         if (!slow) currentAction = dwellMs >= DIRECT_PREBUFFER_DWELL_MS ? 'full' : 'cap';
         if (index < count) actions.push({ index, action: currentAction });
+        const waiting = started === false;
         ahead.forEach((next) => {
-            actions.push({ index: next, action: slow ? 'metadata' : 'cap' });
+            let action = slow ? 'metadata' : 'cap';
+            if (waiting) action = 'hold';
+            actions.push({ index: next, action });
         });
         return {
             ahead: ahead.length,
-            capSeconds: slow ? 0 : DIRECT_PREBUFFER_SECONDS,
-            metadataOnly: slow,
+            capSeconds: capping ? DIRECT_PREBUFFER_SECONDS : 0,
+            metadataOnly: plan.mode === 'metadata',
+            concurrency: plan.concurrency > 0 ? plan.concurrency : 1,
+            mode: plan.mode,
             actions,
         };
     }
@@ -497,7 +938,7 @@
         const playback = cleanPlayback(video.playback);
         if (!playback) return null;
         const likedAt = Number.isFinite(now) ? now : Date.now();
-        return {
+        const entry = {
             sourceId: str(sourceId, 64),
             id: str(video.id, 80),
             pageUrl: str(video.pageUrl),
@@ -509,6 +950,11 @@
             likedAt,
             playback,
         };
+        // The source site's like count at the time of the like (optional:
+        // entries saved before it existed simply have none).
+        const likes = sourceLikes(video);
+        if (likes != null) entry.likes = likes;
+        return entry;
     }
 
     // Validate one stored entry (anything from localStorage may be garbage).
@@ -518,7 +964,7 @@
         if (entry.id == null || entry.id === '') return null;
         const playback = cleanPlayback(entry.playback);
         if (!playback) return null;
-        return {
+        const out = {
             sourceId: str(entry.sourceId, 64),
             id: str(entry.id, 80),
             pageUrl: str(entry.pageUrl),
@@ -530,6 +976,11 @@
             likedAt: Number.isFinite(entry.likedAt) ? entry.likedAt : 0,
             playback,
         };
+        // Optional; a missing or garbled count is dropped, not the entry.
+        if (typeof entry.likes === 'number' && Number.isFinite(entry.likes) && entry.likes >= 0) {
+            out.likes = Math.floor(entry.likes);
+        }
+        return out;
     }
 
     function limitOf(limit) {
@@ -619,22 +1070,26 @@
     // Stored entries -> feed videos (newest first) for the same card UI.
     function bookmarkVideos(list) {
         const entries = normalizeBookmarks(list, Infinity);
-        return entries.map((entry, index) => ({
-            id: entry.id,
-            title: entry.title,
-            rank: 0,
-            rankLabel: `${index + 1}/${entries.length}`,
-            pageUrl: entry.pageUrl,
-            thumbUrl: entry.thumbUrl,
-            duration: entry.duration,
-            views: '',
-            externalUrl: entry.externalUrl,
-            lookup: entry.lookup,
-            playback: { ...entry.playback },
-            likedAt: entry.likedAt,
-            _sourceId: entry.sourceId,
-            _bookmark: true,
-        }));
+        return entries.map((entry, index) => {
+            const video = {
+                id: entry.id,
+                title: entry.title,
+                rank: 0,
+                rankLabel: `${index + 1}/${entries.length}`,
+                pageUrl: entry.pageUrl,
+                thumbUrl: entry.thumbUrl,
+                duration: entry.duration,
+                views: '',
+                externalUrl: entry.externalUrl,
+                lookup: entry.lookup,
+                playback: { ...entry.playback },
+                likedAt: entry.likedAt,
+                _sourceId: entry.sourceId,
+                _bookmark: true,
+            };
+            if (entry.likes != null) video.stats = { likes: entry.likes };
+            return video;
+        });
     }
 
     // ---- いいね一覧: 一覧 / ランダム再生 -------------------------------------
@@ -780,6 +1235,47 @@
         return out;
     }
 
+    // ---- 元サイトのいいね数 (source like count) -----------------------------
+    // Only the structured `stats.likes` the server mapped from the source.
+    // Saves and views are never shown as likes, and the user's own いいね
+    // (bookmarks) never changes this number. null when the source has none.
+    function sourceLikes(video) {
+        if (!video || typeof video !== 'object') return null;
+        const stats = video.stats && typeof video.stats === 'object' ? video.stats : null;
+        if (!stats || stats.likes == null) return null;
+        const count = parseCount(stats.likes);
+        return count == null ? null : Math.floor(count);
+    }
+
+    function groupDigits(count) {
+        return String(count).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+    }
+
+    // Compact Japanese form, as the cards print counts: "3,900", "1.2万",
+    // "123万", "1.2億". Rounds down so a count is never overstated. An
+    // explicit 0 from the source prints "0"; empty only for a missing count.
+    function formatLikeCount(value) {
+        const count = typeof value === 'number' ? value : parseCount(value);
+        if (count == null || !Number.isFinite(count) || count < 0) return '';
+        const n = Math.floor(count);
+        if (n < 1e4) return groupDigits(n);
+        const [size, unit] = n >= 1e8 ? [1e8, '億'] : [1e4, '万'];
+        const whole = Math.floor(n / size);
+        if (whole >= 100) return `${groupDigits(whole)}${unit}`;
+        // Integer maths for the tenth digit, so 2.9 is not read as 2.8999….
+        const tenth = Math.floor((n * 10) / size) % 10;
+        return `${whole}${tenth ? `.${tenth}` : ''}${unit}`;
+    }
+
+    // Displayed figure: the user's own like (1 if this browser bookmarked
+    // the video, otherwise 0) plus the source count. A missing source
+    // count is 0. The stored source number and the bookmark toggle are
+    // unchanged.
+    function combinedLikeCount(video, liked) {
+        const source = sourceLikes(video);
+        return (liked ? 1 : 0) + (source == null ? 0 : source);
+    }
+
     // Every video keeps at least this share of the top weight, so the
     // bottom of a board still turns up now and then (about 1 in 20 against
     // the top video).
@@ -846,7 +1342,27 @@
     }
 
     function feedKey(video) {
-        return bookmarkKey((video && video._sourceId) || '', String(video && video.id));
+        const base = bookmarkKey((video && video._sourceId) || '', String(video && video.id));
+        const pass = video && Number(video._pass);
+        // A later 85po loop pass may show the same id again. Pass 0 is the
+        // first time through the catalog.
+        if (Number.isInteger(pass) && pass > 0) return `${base}\u0000${pass}`;
+        return base;
+    }
+
+    // The catalog 85po already delivered, in a new order, tagged with `pass`
+    // so appendFeed will add videos the viewer has already seen.
+    function reshuffleLoop(collected, order, options = {}) {
+        const pass = Number.isInteger(options.pass) && options.pass > 0 ? options.pass : 1;
+        const base = uniqueVideos(collected).map((video) => {
+            const copy = { ...video };
+            delete copy._pass;
+            return copy;
+        });
+        const ordered = pickFeedOrder(order) === 'ranking'
+            ? shuffleList(base, options.rng)
+            : weightedShuffle(base, feedWeights(base), options.rng);
+        return ordered.map((video) => ({ ...video, _pass: pass }));
     }
 
     // Drop malformed rows, repeats, and anything in `exclude` (keys from
@@ -1032,12 +1548,17 @@
         nextFeedOrder,
         parseCount,
         popularityOf,
+        sourceLikes,
+        formatLikeCount,
+        combinedLikeCount,
         MIN_WEIGHT,
         feedWeights,
         weightedShuffle,
         uniqueVideos,
         orderFeed,
         appendFeed,
+        LOOP_CHUNK,
+        reshuffleLoop,
         LOAD_MORE_AHEAD,
         shouldLoadMore,
         BOOKMARK_LIMIT,
@@ -1064,6 +1585,8 @@
         resolveUrl,
         barSources,
         DEFAULT_SOURCE_ID,
+        LEGACY_IMPLICIT_SOURCE_ID,
+        migrateSavedSource,
         initialSource,
         mergeSourceStatus,
         needsSourceRefresh,
@@ -1089,6 +1612,35 @@
         PRELOAD_AHEAD,
         keepWarm,
         preloadLevel,
+        HIDDEN_VIDEO_PRELOAD_AHEAD,
+        hiddenVideoPreloadDistance,
+        usesHiddenVideoPreload,
+        hiddenVideoTarget,
+        PRELOAD_NEXT,
+        PRELOAD_CONCURRENCY,
+        PRELOAD_RELAY_CONCURRENCY,
+        PRELOAD_MAX_BYTES,
+        PRELOAD_MAX_CARD_BYTES,
+        PRELOAD_MIN_BYTES,
+        PRELOAD_GATE_SECONDS,
+        DEFAULT_PROXY_STREAMS_PER_CLIENT,
+        HLS_PRELOAD_MAX_SEGMENTS,
+        preloadPolicy,
+        preloadPolicyKey,
+        embedPreloadAllowed,
+        relayStreamsPerViewer,
+        preloadGateOpen,
+        preloadMustYield,
+        relayOriginFrom,
+        relayUrl,
+        relayPrefixUrl,
+        relayHeadPlaylistUrl,
+        preloadTarget,
+        hlsPreloadPlan,
+        hlsByteRange,
+        preloadByteBudget,
+        preloadByteCeiling,
+        prefixShort,
         DIRECT_PREBUFFER_AHEAD,
         DIRECT_PREBUFFER_SECONDS,
         DIRECT_PREBUFFER_DWELL_MS,

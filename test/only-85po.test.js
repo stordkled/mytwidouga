@@ -1,6 +1,7 @@
-// Shipped config: only 85po is offered. Other adapters stay registered.
+// Shipped config: 85po (first) and Pornhub are offered. Other adapters stay registered.
 delete process.env.SOURCES_CONFIG;
 delete process.env.SOURCE_ENABLED_PORNHUB;
+delete process.env.SOURCE_ENABLED_85PO;
 delete process.env.SOURCE_ENABLED_TOKYOMOTION;
 delete process.env.SOURCE_ENABLED_TWIVIDEO;
 delete process.env.SOURCE_ENABLED_TWIKEEP;
@@ -12,7 +13,7 @@ const assert = require('node:assert/strict');
 const sources = require('../sources');
 const Logic = require('../src/feed-logic');
 
-const HIDDEN = ['pornhub', 'tokyomotion', 'twivideo', 'twikeep', 'twihozon'];
+const HIDDEN = ['tokyomotion', 'twivideo', 'twikeep', 'twihozon'];
 
 async function withFetch(handler, fn) {
     const original = globalThis.fetch;
@@ -28,31 +29,34 @@ async function withFetch(handler, fn) {
 }
 
 test('hidden sources are filtered out of the offered list and /api/sources', () => {
-    assert.deepEqual(sources.publicList().map((source) => source.id), ['85po']);
+    assert.deepEqual(sources.publicList().map((source) => source.id), ['85po', 'pornhub']);
     const offered = Logic.barSources(sources.publicList(), undefined);
-    assert.deepEqual(offered.map((source) => source.id), ['85po']);
+    assert.deepEqual(offered.map((source) => source.id), ['85po', 'pornhub']);
     for (const id of HIDDEN) {
         assert.equal(sources.get(id) != null, true, `${id} adapter stays registered`);
         assert.equal(offered.some((source) => source.id === id), false);
     }
 });
 
-test('the default source is 85po, including a stale saved source', () => {
+test('nothing saved opens on 85po, which is listed above Pornhub', () => {
     const offered = Logic.barSources(sources.publicList(), undefined);
     assert.equal(Logic.DEFAULT_SOURCE_ID, '85po');
+    assert.equal(offered[0].id, '85po');
+    assert.equal(offered[1].id, 'pornhub');
     assert.equal(Logic.initialSource(offered, null).id, '85po');
     assert.equal(Logic.initialSource(offered, '').id, '85po');
     for (const stale of HIDDEN) {
         assert.equal(Logic.initialSource(offered, stale).id, '85po', stale);
     }
-    assert.equal(Logic.initialSource(offered, '85po').id, '85po');
+    assert.equal(Logic.initialSource(offered, 'pornhub').id, 'pornhub');
 });
 
-test('one offered source makes a horizontal swipe a no-op', () => {
+test('a horizontal swipe moves from 85po to Pornhub and loops', () => {
     const offered = Logic.barSources(sources.publicList(), '85po');
-    assert.equal(offered.length, 1);
-    assert.equal(Logic.stepSource(offered, '85po', 1), null);
-    assert.equal(Logic.stepSource(offered, '85po', -1), null);
+    assert.deepEqual(offered.map((source) => source.id), ['85po', 'pornhub']);
+    assert.equal(Logic.stepSource(offered, '85po', 1).id, 'pornhub');
+    assert.equal(Logic.stepSource(offered, 'pornhub', 1).id, '85po');
+    assert.equal(Logic.stepSource(offered, '85po', -1).id, 'pornhub');
 });
 
 test('bookmarks from hidden sources still list and shuffle', () => {
@@ -74,13 +78,13 @@ test('bookmarks from hidden sources still list and shuffle', () => {
 test('rankings of hidden sources are refused and resolve is not', async () => {
     sources.resetFailures();
     await withFetch(() => { throw new TypeError('offline'); }, async () => {
-        for (const id of ['pornhub', 'tokyomotion', 'twivideo']) {
+        for (const id of ['tokyomotion', 'twivideo', 'twikeep']) {
             const ranking = await sources.fetchRanking(id, '24h');
             assert.equal(ranking.disabled, true, id);
             assert.equal(ranking.reason, 'disabled');
             assert.deepEqual(ranking.videos, []);
         }
-        const resolved = await sources.resolvePlayback('pornhub', 'abc123', { fresh: true });
+        const resolved = await sources.resolvePlayback('85po', 'abc123', { fresh: true });
         assert.equal(resolved.disabled, undefined);
         assert.notEqual(resolved.reason, 'disabled');
     });

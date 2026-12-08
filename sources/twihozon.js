@@ -83,6 +83,15 @@ const COUNT = String.raw`\d[\d,]*(?:\.\d+)?(?:[千万萬億]|[KkMmBb](?![A-Za-z]
 const VIEWS_ONLY = new RegExp(`^(${COUNT})\\s*件の表示$`);
 const VIEWS_IN = new RegExp(`(?<![\\d,.])(${COUNT})\\s*件の表示`);
 const SAVES_AFTER = new RegExp(`^\\s*(${COUNT})(?=\\s|$)`);
+const COUNT_ONLY = new RegExp(`^\\s*${COUNT}\\s*$`);
+
+// A userinfo favorite_count: a non-negative integer or a string that is
+// exactly one count. 0 stays 0; anything else (negative, mixed text) -> null.
+function likeCountOf(value) {
+    if (typeof value === 'number') return Number.isInteger(value) && value >= 0 ? value : null;
+    if (typeof value !== 'string' || !COUNT_ONLY.test(value)) return null;
+    return parseCount(value);
+}
 const SKIP_TAGS = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT']);
 
 // Text of every text node in document order, one segment per node. The live
@@ -164,6 +173,10 @@ function parseUserInfo(html) {
             fullText: typeof item.full_text === 'string' ? item.full_text.slice(0, 1000) : '',
             tweetId: /^\d{5,25}$/.test(String(item.tid || '')) ? String(item.tid) : '',
             screenName: /^[A-Za-z0-9_]{1,30}$/.test(String(item.screen_name || '')) ? item.screen_name : '',
+            // The tweet's like count as the site records it (Twitter's
+            // favorite_count). An explicit 0 is kept; absent or malformed
+            // ("-1", "N/A 404") -> null, never invented.
+            likes: likeCountOf(item.favorite_count),
             variants,
         });
     }
@@ -231,6 +244,7 @@ function parseListing(html, base = ORIGIN) {
             ].filter(Boolean).join(' · '),
             stats: {
                 saves: saves != null ? saves : undefined,
+                likes: record && record.likes != null ? record.likes : undefined,
                 views: views != null ? views : undefined,
             },
             pageUrl: page,
@@ -257,6 +271,7 @@ function parsePlayTitle(html) {
 }
 
 const MAX_PROBES = 6;
+const PROBE_TIMEOUT_MS = 3500;
 
 function transientStatus(status) {
     return status === 0 || status === 408 || status === 429 || status >= 500;
@@ -295,11 +310,17 @@ async function resolvePlayback(id) {
     const candidates = [...new Set([...allVideos(html), ...(knownVariants.get(id) || [])])].slice(0, MAX_PROBES);
     if (candidates.length === 0) throw unavailable('no video.twimg.com MP4 on the play page');
     const statuses = [];
-    for (const url of candidates) {
-        const probe = await probeMedia(url, { timeout: 6000 });
+    const probeVariant = (url) => probeMedia(url, { timeout: PROBE_TIMEOUT_MS });
+    for (const url of candidates.slice(0, 2)) {
+        const probe = await probeVariant(url);
         if (probe.ok) return withTitle({ kind: 'file', url }, title);
         statuses.push(probe.status);
     }
+    const remaining = candidates.slice(2);
+    const probes = await Promise.all(remaining.map(probeVariant));
+    const playable = probes.findIndex((probe) => probe.ok);
+    if (playable !== -1) return withTitle({ kind: 'file', url: remaining[playable] }, title);
+    statuses.push(...probes.map((probe) => probe.status));
     // A probe that could not reach the CDN (0) or got a transient
     // 408/429/5xx says nothing about the media: let the player's own ladder
     // try the best URL instead of calling it deleted and skipping it.
