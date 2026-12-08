@@ -252,6 +252,16 @@
         return distance >= 1 && distance <= PRELOAD_AHEAD;
     }
 
+    function keepRecent(cardIndex, currentIndex) {
+        return cardIndex === currentIndex - 1;
+    }
+
+    function landedCardIndex(scrollTop, cardHeight, total) {
+        if (!Number.isFinite(scrollTop) || !Number.isFinite(cardHeight) || cardHeight <= 0
+            || !Number.isInteger(total) || total <= 0) return 0;
+        return Math.min(Math.max(Math.round(scrollTop / cardHeight), 0), total - 1);
+    }
+
     function preloadLevel(offset) {
         if (offset === 1) return 'auto';
         return offset === 2 ? 'metadata' : 'none';
@@ -851,6 +861,8 @@
         CLIENT_RESOLVE_TTL_MS,
         PRELOAD_AHEAD,
         keepWarm,
+        keepRecent,
+        landedCardIndex,
         preloadLevel,
         INITIAL_CARDS,
         isBootUrl,
