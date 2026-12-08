@@ -1,5 +1,6 @@
 const { loadHtml, cleanText, absUrl } = require('../lib/html');
 const { UA, getText, responseFailure } = require('../lib/http');
+const { cachePlaylistText } = require('../lib/proxy');
 const { withMirror, activeBase, embedTemplateFor, fillTemplate } = require('../lib/mirrors');
 
 // Most-viewed boards. Pornhub's public listing is /video?o=mv with t=t|w|m
@@ -195,7 +196,9 @@ async function playlistText(url, referer) {
     const response = await fetchBytes(url, referer);
     const text = await response.text();
     if (!response.ok || !text.startsWith('#EXTM3U')) return null;
-    return { text, url: response.url || url };
+    const finalUrl = response.url || url;
+    cachePlaylistText(url, text, finalUrl);
+    return { text, url: finalUrl };
 }
 
 async function startsWithSyncByte(url, referer) {
