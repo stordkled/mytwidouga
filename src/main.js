@@ -346,6 +346,7 @@ function maybeLoadMore(index) {
 }
 
 function handleFeedScrollEnd() {
+    if (cardNodes.length === 0) return;
     const landed = Logic.landedCardIndex(videoFeed.scrollTop, videoFeed.clientHeight, cardNodes.length);
     if (landed !== activePlay) {
         playCard(landed);
@@ -1526,7 +1527,9 @@ function setupObserver() {
             if (entry.isIntersecting && entry.intersectionRatio >= 0.6) {
                 playCard(index);
                 maybeLoadMore(index);
-            } else if (index !== currentVideoIndex && !isWarmAhead(entry.target, index, currentVideoIndex)) {
+            } else if (index !== currentVideoIndex
+                && !isWarmAhead(entry.target, index, currentVideoIndex)
+                && !(Logic.keepRecent(index, currentVideoIndex) && entry.target._recentUrl)) {
                 stopCard(entry.target);
             }
         });
