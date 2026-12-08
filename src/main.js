@@ -522,11 +522,13 @@ function appendCards() {
         fragment.appendChild(card);
         cardNodes.push(card);
         added.push(card);
-        const ad = mountInfeedAfter(index, fragment, card);
-        if (ad) addedSlides.push(ad);
     }
     if (added.length === 0) return;
     videoFeed.appendChild(fragment);
+    added.forEach((card) => {
+        const ad = mountInfeedAfter(Number(card.dataset.index), videoFeed, card);
+        if (ad) addedSlides.push(ad);
+    });
     if (feedObserver) [...added, ...addedSlides].forEach((card) => feedObserver.observe(card));
     setupEventListeners(added);
     // New elements for cards in the ahead window: hand them their prefixes.
@@ -1007,9 +1009,11 @@ function renderVideos(list) {
         const card = createVideoCard(video, index);
         fragment.appendChild(card);
         cardNodes.push(card);
-        mountInfeedAfter(index, fragment, card);
     });
     videoFeed.appendChild(fragment);
+    cardNodes.forEach((card, index) => {
+        mountInfeedAfter(index, videoFeed, card);
+    });
     setupObserver();
     setupEventListeners();
     if (list.length > Logic.INITIAL_CARDS) scheduleCardFlush(CARD_FLUSH_MS);

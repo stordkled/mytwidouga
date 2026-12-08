@@ -12,7 +12,7 @@ test('feed cards are indexed separately from ads and rendered in fragments', () 
     assert.match(main, /function renderVideos\(list\) \{[\s\S]*?cardNodes = \[\];[\s\S]*?videoFeed\.replaceChildren\(\);[\s\S]*?videoFeed\.scrollTop = 0;[\s\S]*?document\.createDocumentFragment\(\)[\s\S]*?cardNodes\.push\(card\);[\s\S]*?setupObserver\(\);/);
     assert.match(main, /function appendCards\(\) \{[\s\S]*?const start = cardNodes\.length;[\s\S]*?document\.createDocumentFragment\(\)[\s\S]*?cardNodes\.push\(card\);/);
     assert.match(main, /function showMessage\([\s\S]*?stopAll\(\);\s*cardNodes = \[\];/);
-    assert.match(main, /mountInfeedAfter\(index, fragment, card\)/);
+    assert.match(main, /videoFeed\.appendChild\(fragment\);[\s\S]*?mountInfeedAfter\([^)]*videoFeed, card\)/);
     assert.match(main, /if \(leftIndex !== index\) stopCard\(cardAt\(leftIndex\)\);/);
 });
 

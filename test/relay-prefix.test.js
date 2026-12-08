@@ -347,6 +347,6 @@ test('a VOD or master playlist is briefly cacheable for the preload; a live wind
     assert.equal(vod.status, 200);
     assert.equal(vod.headers['cache-control'], 'private, max-age=60');
     live = true;
-    const liveRes = await get('/v/index.m3u8', { prefix: false });
+    const liveRes = await get('/v/live.m3u8', { prefix: false });
     assert.equal(liveRes.headers['cache-control'], 'no-store');
 });
