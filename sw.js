@@ -1,4 +1,4 @@
-const CACHE_NAME = 'twivideo-shorts-v12';
+const CACHE_NAME = 'twivideo-shorts-v13';
 const STATIC_ASSETS = [
     '/',
     '/index.html',
@@ -28,7 +28,7 @@ async function networkFirst(request) {
         }
         return response;
     } catch (err) {
-        const cached = await caches.match(request);
+        const cached = await caches.match(request, { ignoreSearch: true });
         if (cached) return cached;
         throw err;
     }

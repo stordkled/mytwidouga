@@ -74,6 +74,8 @@ let isMuted = true;
 let currentVideoIndex = 0;
 let isLoading = false;
 let lastTapTime = 0;
+const DOUBLE_TAP_MS = 250;
+let singleTapTimer = null;
 let loadController = null;
 let playToken = 0;
 let activePlay = -1;
@@ -81,6 +83,8 @@ let playbackConfig = { mode: 'auto', fullProxyEnabled: true, maxProxyStreams: 3,
 // The ladder step that last worked, per source and media kind (with expiry).
 const ladderMemory = Logic.createLadderMemory(bookmarkStorage(), STORAGE_LADDER);
 const thumbStrategy = new Map();
+let cardNodes = [];
+const liveCards = new Set();
 // The last board's first page, requested alongside /api/sources at startup.
 let bootFetch = null;
 // Cards beyond the first few are added after the first video starts.
@@ -219,14 +223,19 @@ function visibleSources() {
     return Logic.barSources(sources, currentSource && currentSource.id);
 }
 
+function clearSingleTap() {
+    if (singleTapTimer) clearTimeout(singleTapTimer);
+    singleTapTimer = null;
+}
+
 function selectSource(source, remember) {
     currentSource = source;
-    const saved = localStorage.getItem(STORAGE_PERIOD + source.id);
+    const saved = readSetting(STORAGE_PERIOD + source.id);
     currentPeriod = source.periods.some((period) => period.id === saved)
         ? saved
         : source.periods[0].id;
-    currentMetric = Logic.pickMetric(source, localStorage.getItem(STORAGE_METRIC + source.id));
-    if (remember) localStorage.setItem(STORAGE_SOURCE, source.id);
+    currentMetric = Logic.pickMetric(source, readSetting(STORAGE_METRIC + source.id));
+    if (remember) writeSetting(STORAGE_SOURCE, source.id);
 }
 
 function renderSourceBar() {
@@ -336,6 +345,23 @@ function maybeLoadMore(index) {
     loadMoreVideos();
 }
 
+function handleFeedScrollEnd() {
+    const landed = Logic.landedCardIndex(videoFeed.scrollTop, videoFeed.clientHeight, cardNodes.length);
+    if (landed !== activePlay) {
+        playCard(landed);
+        maybeLoadMore(landed);
+    }
+}
+
+videoFeed.addEventListener('scrollend', handleFeedScrollEnd);
+if (!('onscrollend' in videoFeed)) {
+    let scrollEndTimer = null;
+    videoFeed.addEventListener('scroll', () => {
+        clearTimeout(scrollEndTimer);
+        scrollEndTimer = setTimeout(handleFeedScrollEnd, 140);
+    }, { passive: true });
+}
+
 // The next page of the same board, ordered like the first one (weighted
 // shuffle or board order) and appended below; videos already in the feed
 // are skipped (Logic.appendFeed). Cards on screen are left as they are.
@@ -378,14 +404,17 @@ async function loadMoreVideos() {
 // already shown. Cards are in feed order, so the count is the next index.
 function appendCards() {
     const added = [];
-    const start = videoFeed.querySelectorAll('.video-card').length;
+    const start = cardNodes.length;
     if (start === 0) return;
+    const fragment = document.createDocumentFragment();
     for (let index = start; index < videos.length; index += 1) {
         const card = createVideoCard(videos[index], index);
-        videoFeed.appendChild(card);
+        fragment.appendChild(card);
+        cardNodes.push(card);
         added.push(card);
     }
     if (added.length === 0) return;
+    videoFeed.appendChild(fragment);
     if (feedObserver) added.forEach((card) => feedObserver.observe(card));
     setupEventListeners(added);
 }
@@ -469,7 +498,7 @@ function renderPeriodBar() {
         button.addEventListener('click', () => {
             if (period.id === currentPeriod) return;
             currentPeriod = period.id;
-            localStorage.setItem(STORAGE_PERIOD + currentSource.id, period.id);
+            writeSetting(STORAGE_PERIOD + currentSource.id, period.id);
             renderPeriodBar();
             loadVideos();
         });
@@ -487,7 +516,7 @@ function renderPeriodBar() {
         button.querySelector('span').textContent = active.label;
         button.addEventListener('click', () => {
             currentMetric = Logic.nextMetric(metrics, currentMetric);
-            localStorage.setItem(STORAGE_METRIC + currentSource.id, currentMetric);
+            writeSetting(STORAGE_METRIC + currentSource.id, currentMetric);
             renderPeriodBar();
             loadVideos();
         });
@@ -527,6 +556,8 @@ function applyFeedOrder() {
 }
 
 function showMessage(title, message, onRetry, options = {}) {
+    stopAll();
+    cardNodes = [];
     videoFeed.replaceChildren();
     const wrap = document.createElement('div');
     wrap.className = 'error-state';
@@ -615,12 +646,13 @@ function createVideoCard(video, index) {
     media.addEventListener('error', () => {
         // A failed background preload is not this card's failure: drop it
         // and keep the poster. The ladder runs normally when the card plays.
-        if (card._warmUrl) {
+        if (card._warmUrl || card._recentUrl) {
             card._warmUrl = null;
+            card._recentUrl = null;
             releaseMedia(media);
+            liveCards.delete(card);
             return;
         }
-        if (media.getAttribute('poster')) media.removeAttribute('poster');
     });
     media.addEventListener('ended', () => {
         if (media.dataset.rewinding === '1') return;
@@ -653,8 +685,16 @@ function createVideoCard(video, index) {
 
 function renderVideos(list) {
     stopAll();
+    cardNodes = [];
     videoFeed.replaceChildren();
-    list.slice(0, Logic.INITIAL_CARDS).forEach((video, index) => videoFeed.appendChild(createVideoCard(video, index)));
+    videoFeed.scrollTop = 0;
+    const fragment = document.createDocumentFragment();
+    list.slice(0, Logic.INITIAL_CARDS).forEach((video, index) => {
+        const card = createVideoCard(video, index);
+        cardNodes.push(card);
+        fragment.appendChild(card);
+    });
+    videoFeed.appendChild(fragment);
     setupObserver();
     setupEventListeners();
     if (list.length > Logic.INITIAL_CARDS) scheduleCardFlush(CARD_FLUSH_MS);
@@ -680,7 +720,7 @@ function setCardLoading(card, loading) {
 }
 
 function cardAt(index) {
-    return videoFeed.querySelectorAll('.video-card')[index] || null;
+    return cardNodes[index] || null;
 }
 
 // Removing src alone does not stop the download: the element keeps the old
@@ -688,6 +728,7 @@ function cardAt(index) {
 // runs the load algorithm again with no source.
 function releaseMedia(media) {
     if (!media) return;
+    media.dataset.rewinding = '';
     media.onerror = null;
     if (!media.paused) media.pause();
     if (media.hasAttribute('src') || media.currentSrc) {
@@ -700,9 +741,12 @@ function releaseMedia(media) {
 
 function stopCard(card) {
     if (!card) return;
+    liveCards.delete(card);
     setCardLoading(card, false);
     card._warmUrl = null;
     card._warmEmbed = false;
+    card._recentUrl = null;
+    card._playingMode = null;
     if (card._hls) {
         card._hls.destroy();
         card._hls = null;
@@ -728,9 +772,10 @@ function stopCard(card) {
 
 function stopAll() {
     cancelCardFlush();
+    clearSingleTap();
     playToken += 1;
     activePlay = -1;
-    videoFeed.querySelectorAll('.video-card').forEach(stopCard);
+    [...liveCards].forEach(stopCard);
 }
 
 function showPlayIcon(index, isPaused, persistent) {
@@ -738,8 +783,13 @@ function showPlayIcon(index, isPaused, persistent) {
     if (!icon) return;
     icon.querySelector('i').className = isPaused ? 'fas fa-play' : 'fas fa-pause';
     icon.classList.add('visible');
+    clearTimeout(icon._hideTimer);
+    icon._hideTimer = null;
     if (!persistent) {
-        setTimeout(() => icon.classList.remove('visible'), 600);
+        icon._hideTimer = setTimeout(() => {
+            icon.classList.remove('visible');
+            icon._hideTimer = null;
+        }, 600);
     }
 }
 
@@ -851,6 +901,7 @@ function bindSeekbar(card) {
         bar.classList.remove('dragging');
         card.classList.remove('seeking');
         lastTapTime = 0;
+        clearSingleTap();
         if (commit) seekMedia(media, Logic.clampSeekTime(time, mediaTiming(media)));
         renderSeek(card, mediaTiming(media));
     };
@@ -859,6 +910,7 @@ function bindSeekbar(card) {
         event.stopPropagation();
         // A tap on the bar never counts toward a double-tap like.
         lastTapTime = 0;
+        clearSingleTap();
         if (typeof event.button === 'number' && event.button > 0) return;
         const info = mediaTiming(media);
         if (!info.canSeek) return;
@@ -1018,6 +1070,8 @@ function mountEmbed(card, embedUrl) {
     if (frame.src !== embedUrl) frame.src = embedUrl;
     card.classList.add('embed-shield');
     card.classList.remove('embed-interactive');
+    card._playingMode = 'embed';
+    liveCards.add(card);
     const overlay = card.querySelector('.play-pause-overlay');
     if (overlay) {
         overlay.style.display = '';
@@ -1111,7 +1165,9 @@ function mountFile(card, index, url, stallMs) {
     if (media.getAttribute('src') !== url) media.src = url;
     const started = waitUntilPlaying(media, stallMs);
     const playPromise = media.play();
-    if (playPromise) playPromise.catch(() => {});
+    if (playPromise) playPromise.catch((err) => {
+        if (err && err.name === 'NotAllowedError') showPlayIcon(index, true, true);
+    });
     return started;
 }
 
@@ -1199,6 +1255,7 @@ function isHls(playback) {
 
 function clearMedia(card) {
     card._warmUrl = null;
+    card._recentUrl = null;
     if (card._hls) {
         card._hls.destroy();
         card._hls = null;
@@ -1208,15 +1265,19 @@ function clearMedia(card) {
 
 // The element was preloaded with exactly the URL this step is about to play.
 function holdsWarmMedia(card, mode, playback) {
-    if (mode !== 'direct' || !playback || isHls(playback) || !card._warmUrl) return false;
+    const warmUrl = card._warmUrl || card._recentUrl;
+    if (mode !== 'direct' || !playback || isHls(playback) || !warmUrl) return false;
     const media = card.querySelector('video');
-    return card._warmUrl === playback.url && media.getAttribute('src') === playback.url && !media.error;
+    return warmUrl === playback.url && media.getAttribute('src') === playback.url && !media.error;
 }
 
 async function tryMode(mode, playback, card, index) {
     // Keep what the preload buffered; anything else starts clean.
-    if (holdsWarmMedia(card, mode, playback)) card._warmUrl = null;
-    else clearMedia(card);
+    const holdsWarm = holdsWarmMedia(card, mode, playback);
+    if (holdsWarm) {
+        card._warmUrl = null;
+        card._recentUrl = null;
+    } else clearMedia(card);
     const stallMs = Logic.stepTimeoutMs(mode);
     const sourceId = sourceOf(videos[index]);
     const embedUrl = (playback && playback.embedUrl) || (videos[index] && videos[index].playback.embedUrl);
@@ -1250,6 +1311,7 @@ function yieldToBrowser() {
 
 async function playCard(index) {
     if (syncPlay) return;
+    if (index >= 1 && cardFlushTimer) flushCards();
     const card = cardAt(index);
     const video = videos[index];
     if (!card || !video) return;
@@ -1261,10 +1323,28 @@ async function playCard(index) {
     const playStartedAt = performance.now();
     const timingKind = firstPlayDone ? 'swipe' : 'startup';
     card._warmEmbed = false;
+    liveCards.add(card);
     try {
-        videoFeed.querySelectorAll('.video-card').forEach((other, otherIndex) => {
-            if (otherIndex !== index && !isWarmAhead(other, otherIndex, index)) stopCard(other);
-        });
+        for (const other of [...liveCards]) {
+            const otherIndex = Number(other.dataset.index);
+            if (otherIndex !== index && !isWarmAhead(other, otherIndex, index)) {
+                const media = other.querySelector('video');
+                const recentUrl = media && media.getAttribute('src');
+                if (Logic.keepRecent(otherIndex, index)
+                    && other._playingMode === 'direct'
+                    && !other._hls
+                    && !isHls((videos[otherIndex] && ((videos[otherIndex]._resolved && videos[otherIndex]._resolved.playback) || videos[otherIndex].playback)))
+                    && !other.querySelector('iframe.embed-player')
+                    && recentUrl
+                    && !media.error) {
+                    media.pause();
+                    other._recentUrl = recentUrl;
+                    other._warmUrl = null;
+                } else {
+                    stopCard(other);
+                }
+            }
+        }
     } finally {
         syncPlay = false;
     }
@@ -1283,6 +1363,7 @@ async function playCard(index) {
     let playback = video.playback;
     try {
         playback = await resolvePlayback(video, false);
+        if (current()) preloadResolveAhead(index);
     } catch (err) {
         if (!current()) return;
         if (err.unavailable) {
@@ -1342,6 +1423,8 @@ async function playCard(index) {
         }
         if (!current()) return;
         if (ok) {
+            card._playingMode = mode;
+            liveCards.add(card);
             if (forced === 'auto') ladderMemory.set(sourceId, ladderKind(), mode);
             setCardLoading(card, false);
             // From page open for the first video, from the swipe afterwards.
@@ -1372,6 +1455,20 @@ function isWarmAhead(card, cardIndex, currentIndex) {
     return Logic.keepWarm(cardIndex, currentIndex) && Boolean(card._warmUrl || card._warmEmbed);
 }
 
+// Resolve nearby resolve-kind entries early so a fast swipe already has its
+// playback metadata in flight before the next card becomes active.
+function preloadResolveAhead(index) {
+    for (let offset = 1; offset <= Logic.PRELOAD_AHEAD; offset += 1) {
+        const ahead = videos[index + offset];
+        if (!ahead || ahead.playback.kind !== 'resolve') continue;
+        const sourceId = sourceOf(ahead);
+        if (!bookmarkMode && (!currentSource || currentSource.id !== sourceId)) continue;
+        const forced = (playbackConfig.sources && playbackConfig.sources[sourceId]) || playbackConfig.mode || 'auto';
+        if (forced === 'embed') continue;
+        resolvePlayback(ahead, false).catch(() => {});
+    }
+}
+
 // While a video plays: resolve the next two, buffer the next one and fetch
 // metadata for the one after. Media that needs the full relay is resolved
 // only, because a viewer has just two relay slots and the playing video
@@ -1393,11 +1490,6 @@ function preloadCard(index, offset) {
         if (!bookmarkMode && (!currentSource || currentSource.id !== sourceId)) return;
         if (!playback) return;
         if (forced === 'embed' || playback.kind === 'embed') {
-            const embedUrl = playback.embedUrl || playback.url || video.playback.embedUrl;
-            if (offset === 1 && embedUrl && !card.querySelector('iframe.embed-player')) {
-                mountEmbed(card, embedUrl);
-                card._warmEmbed = true;
-            }
             return;
         }
         // An IP-bound or Referer-checked URL only plays through the relay;
@@ -1417,6 +1509,7 @@ function preloadCard(index, offset) {
         prepareVideo(media);
         media.preload = Logic.preloadLevel(offset);
         card._warmUrl = playback.url;
+        liveCards.add(card);
         media.src = playback.url;
     }).catch(() => { /* the ladder resolves again when the card plays */ });
 }
@@ -1439,7 +1532,7 @@ function setupObserver() {
         });
     }, { threshold: [0.6], root: videoFeed });
     feedObserver = observer;
-    videoFeed.querySelectorAll('.video-card').forEach((card) => observer.observe(card));
+    cardNodes.forEach((card) => observer.observe(card));
 }
 
 function togglePlayPause(index) {
@@ -1473,46 +1566,21 @@ function updateAllMuteState() {
 }
 
 function bindEmbedShield(overlay) {
-    let startY = 0;
-    let lastY = 0;
-    let moved = false;
+    let down = null;
     overlay.addEventListener('pointerdown', (event) => {
         if (!overlay.closest('.embed-shield')) return;
-        startY = lastY = event.clientY;
-        moved = false;
-        overlay.setPointerCapture(event.pointerId);
-    });
-    overlay.addEventListener('pointermove', (event) => {
-        if (!overlay.closest('.embed-shield')) return;
-        const dy = event.clientY - lastY;
-        if (Math.abs(event.clientY - startY) > 10) {
-            moved = true;
-            videoFeed.scrollTop -= dy;
-            lastY = event.clientY;
-        }
+        down = { pointerId: event.pointerId, x: event.clientX, y: event.clientY };
     });
     overlay.addEventListener('pointerup', (event) => {
-        if (!overlay.closest('.embed-shield')) return;
-        try { overlay.releasePointerCapture(event.pointerId); } catch { /* already released */ }
-        if (moved) return;
-        overlay.style.pointerEvents = 'none';
-        const under = document.elementFromPoint(event.clientX, event.clientY);
-        overlay.style.pointerEvents = '';
-        if (under && under !== overlay) {
-            under.dispatchEvent(new MouseEvent('click', {
-                bubbles: true,
-                cancelable: true,
-                clientX: event.clientX,
-                clientY: event.clientY,
-                view: window,
-            }));
+        const start = down;
+        down = null;
+        const card = overlay.closest('.embed-shield');
+        if (!card || !start || start.pointerId !== event.pointerId) return;
+        if (Math.hypot(event.clientX - start.x, event.clientY - start.y) < 10) {
+            card.classList.add('embed-interactive');
         }
     });
-    overlay.addEventListener('wheel', (event) => {
-        if (!overlay.closest('.embed-shield')) return;
-        videoFeed.scrollTop += event.deltaY;
-        event.preventDefault();
-    }, { passive: false });
+    overlay.addEventListener('pointercancel', () => { down = null; });
 }
 
 // `cards`: only these (cards appended by the infinite scroll); default all.
@@ -1527,7 +1595,8 @@ function setupEventListeners(cards) {
             if (card && card.classList.contains('embed-shield')) return;
             const now = Date.now();
             const index = Number(overlay.dataset.index);
-            if (now - lastTapTime < 400) {
+            if (now - lastTapTime < DOUBLE_TAP_MS) {
+                clearSingleTap();
                 lastTapTime = 0;
                 const card = cardAt(index);
                 if (!card) return;
@@ -1543,7 +1612,12 @@ function setupEventListeners(cards) {
                 return;
             }
             lastTapTime = now;
-            togglePlayPause(index);
+            clearSingleTap();
+            singleTapTimer = setTimeout(() => {
+                singleTapTimer = null;
+                lastTapTime = 0;
+                togglePlayPause(index);
+            }, DOUBLE_TAP_MS);
         });
     });
 
@@ -1571,7 +1645,20 @@ function setupEventListeners(cards) {
             if (navigator.share) {
                 try { await navigator.share({ title: sourceInfo(sourceOf(video)).name, url }); } catch { /* dismissed */ }
             } else {
-                await navigator.clipboard.writeText(url);
+                try {
+                    if (!navigator.clipboard || !navigator.clipboard.writeText) throw new Error('Clipboard unavailable');
+                    await navigator.clipboard.writeText(url);
+                } catch {
+                    const input = document.createElement('textarea');
+                    input.value = url;
+                    input.setAttribute('readonly', '');
+                    input.style.position = 'fixed';
+                    input.style.opacity = '0';
+                    document.body.appendChild(input);
+                    input.select();
+                    try { document.execCommand('copy'); } catch { /* unavailable in this browser */ }
+                    input.remove();
+                }
                 const label = button.querySelector('.btn-label');
                 label.textContent = 'コピー済';
                 setTimeout(() => { label.textContent = '共有'; }, 1500);
@@ -1721,6 +1808,8 @@ async function loadVideos(options = {}) {
 }
 
 document.addEventListener('keydown', (event) => {
+    if (event.metaKey || event.ctrlKey || event.altKey
+        || (event.target && ['INPUT', 'TEXTAREA', 'SELECT'].includes(event.target.tagName))) return;
     if (event.key === 'ArrowDown' || event.key === 'j') {
         event.preventDefault();
         const next = cardAt(currentVideoIndex + 1);
@@ -1762,11 +1851,11 @@ async function init() {
         sourcesRefreshedAt = Date.now();
         playbackConfig = data.playback || playbackConfig;
         if (sources.length === 0) throw new Error('ソースがありません');
-        const saved = localStorage.getItem(STORAGE_SOURCE);
+        const saved = readSetting(STORAGE_SOURCE);
         // A source the server no longer has (a removed adapter) is
         // forgotten, so this browser opens on the default from now on.
         if (saved && !sources.some((source) => source.id === saved)) {
-            localStorage.removeItem(STORAGE_SOURCE);
+            try { localStorage.removeItem(STORAGE_SOURCE); } catch { /* ignore */ }
         }
         // A source hidden in config/sources.json is not offered, even if it
         // was the last one this browser used. With nothing saved: Pornhub.
