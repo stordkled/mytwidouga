@@ -69,6 +69,11 @@ function writeSetting(key, value) {
     } catch { /* kept for this page only */ }
 }
 
+function clearSingleTap() {
+    if (singleTapTimer) clearTimeout(singleTapTimer);
+    singleTapTimer = null;
+}
+
 // 'random' (weighted by saves/likes/views, default) or 'ranking'.
 let feedOrder = Logic.pickFeedOrder(readSetting(STORAGE_ORDER));
 // The ranking as the server sent it (board order), so the order toggle can
@@ -107,9 +112,13 @@ let isMuted = true;
 let currentVideoIndex = 0;
 let isLoading = false;
 let lastTapTime = 0;
+const DOUBLE_TAP_MS = 250;
+let singleTapTimer = null;
 let loadController = null;
 let playToken = 0;
 let activePlay = -1;
+let cardNodes = [];
+const liveCards = new Set();
 let playbackConfig = { mode: 'auto', fullProxyEnabled: true, maxProxyStreams: 3, maxProxyStreamsPerClient: 2, sources: {} };
 // The ladder step that last worked, per source and media kind (with expiry).
 const ladderMemory = Logic.createLadderMemory(bookmarkStorage(), STORAGE_LADDER);
@@ -248,14 +257,14 @@ function visibleSources() {
 
 function selectSource(source, remember) {
     currentSource = source;
-    const saved = localStorage.getItem(STORAGE_PERIOD + source.id);
+    const saved = readSetting(STORAGE_PERIOD + source.id);
     currentPeriod = source.periods.some((period) => period.id === saved)
         ? saved
         : source.periods[0].id;
-    currentMetric = Logic.pickMetric(source, localStorage.getItem(STORAGE_METRIC + source.id));
+    currentMetric = Logic.pickMetric(source, readSetting(STORAGE_METRIC + source.id));
     if (remember) {
-        localStorage.setItem(STORAGE_SOURCE, source.id);
-        localStorage.setItem(STORAGE_SOURCE_EXPLICIT, '1');
+        writeSetting(STORAGE_SOURCE, source.id);
+        try { localStorage.setItem(STORAGE_SOURCE_EXPLICIT, '1'); } catch { /* ignore */ }
     }
     syncAdsSource();
 }
@@ -504,16 +513,21 @@ async function loadMoreVideos() {
 // Ad slides are not .video-card, so they never shift that index or paging.
 function appendCards() {
     const added = [];
-    const start = videoFeed.querySelectorAll('.video-card').length;
+    const addedSlides = [];
+    const fragment = document.createDocumentFragment();
+    const start = cardNodes.length;
     if (start === 0) return;
     for (let index = start; index < videos.length; index += 1) {
         const card = createVideoCard(videos[index], index);
-        videoFeed.appendChild(card);
+        fragment.appendChild(card);
+        cardNodes.push(card);
         added.push(card);
-        mountInfeedAfter(index);
+        const ad = mountInfeedAfter(index, fragment, card);
+        if (ad) addedSlides.push(ad);
     }
     if (added.length === 0) return;
-    if (feedObserver) added.forEach((card) => feedObserver.observe(card));
+    videoFeed.appendChild(fragment);
+    if (feedObserver) [...added, ...addedSlides].forEach((card) => feedObserver.observe(card));
     setupEventListeners(added);
     // New elements for cards in the ahead window: hand them their prefixes.
     if (preloadStartedIndex === currentVideoIndex) primeDirectPrebuffer(currentVideoIndex);
@@ -528,16 +542,16 @@ function clearInfeedAds() {
 // One ad after every Nth video (config `every`, default 6). Mounting runs
 // only after the shell is in the feed, and a thrown ad never stops paging.
 function watchFeedCard(card) {
-    if (feedObserver && card) feedObserver.observe(card);
+    if (feedObserver && card && card.isConnected) feedObserver.observe(card);
 }
 
-function mountInfeedAfter(index) {
+function mountInfeedAfter(index, parent = videoFeed, after = null) {
     const api = window.Ads;
-    if (!api || !adsRuntime) return;
+    if (!api || !adsRuntime) return null;
     try {
-        if (!api.adFollowsVideo(index, adsRuntime.every())) return;
-        watchFeedCard(adsRuntime.mountInfeed(videoFeed));
-    } catch { /* a broken ad cannot stop paging or playback */ }
+        if (!api.adFollowsVideo(index, adsRuntime.every())) return null;
+        return adsRuntime.mountInfeed(parent, after);
+    } catch { return null; /* a broken ad cannot stop paging or playback */ }
 }
 
 function backfillInfeedAds() {
@@ -728,7 +742,7 @@ function renderPeriodBar() {
         button.addEventListener('click', () => {
             if (period.id === currentPeriod) return;
             currentPeriod = period.id;
-            localStorage.setItem(STORAGE_PERIOD + currentSource.id, period.id);
+            writeSetting(STORAGE_PERIOD + currentSource.id, period.id);
             renderPeriodBar();
             loadVideos();
         });
@@ -746,7 +760,7 @@ function renderPeriodBar() {
         button.querySelector('span').textContent = active.label;
         button.addEventListener('click', () => {
             currentMetric = Logic.nextMetric(metrics, currentMetric);
-            localStorage.setItem(STORAGE_METRIC + currentSource.id, currentMetric);
+            writeSetting(STORAGE_METRIC + currentSource.id, currentMetric);
             renderPeriodBar();
             loadVideos();
         });
@@ -815,6 +829,8 @@ function applyFeedOrder() {
 }
 
 function showMessage(title, message, onRetry, options = {}) {
+    stopAll();
+    cardNodes = [];
     videoFeed.replaceChildren();
     const wrap = document.createElement('div');
     wrap.className = 'error-state';
@@ -913,7 +929,6 @@ function createVideoCard(video, index) {
             releaseMedia(media);
             return;
         }
-        if (media.getAttribute('poster')) media.removeAttribute('poster');
     });
     // Start offset: one seek per loaded resource, for every <video> step
     // (file, hls.js, native HLS, relay). `emptied` marks a new resource. No
@@ -984,11 +999,17 @@ function createVideoCard(video, index) {
 
 function renderVideos(list) {
     stopAll();
+    cardNodes = [];
     videoFeed.replaceChildren();
+    videoFeed.scrollTop = 0;
+    const fragment = document.createDocumentFragment();
     list.slice(0, Logic.INITIAL_CARDS).forEach((video, index) => {
-        videoFeed.appendChild(createVideoCard(video, index));
-        mountInfeedAfter(index);
+        const card = createVideoCard(video, index);
+        fragment.appendChild(card);
+        cardNodes.push(card);
+        mountInfeedAfter(index, fragment, card);
     });
+    videoFeed.appendChild(fragment);
     setupObserver();
     setupEventListeners();
     if (list.length > Logic.INITIAL_CARDS) scheduleCardFlush(CARD_FLUSH_MS);
@@ -1016,7 +1037,7 @@ function setCardLoading(card, loading) {
 }
 
 function cardAt(index) {
-    return videoFeed.querySelectorAll('.video-card')[index] || null;
+    return cardNodes[index] || null;
 }
 
 // 85po plays its CDN MP4 directly; its playing card is also held at the
@@ -1337,7 +1358,7 @@ function primeDirectPrebuffer(index, dwellMs = 0) {
     const started = preloadStartedIndex === index;
     // Rendered cards count too: a prefix that finished before its card
     // existed is attached by the sync that runs once the card is added.
-    const rendered = videoFeed.querySelectorAll('.video-card').length;
+    const rendered = cardNodes.length || videoFeed.querySelectorAll('.video-card').length;
     const key = `${index}:${dwellMs}:${Logic.preloadPolicyKey(policy)}:${started ? 1 : 0}:${videos.length}:${rendered}`;
     if (key === directPrimeKey) return;
     directPrimeKey = key;
@@ -1358,6 +1379,7 @@ function primeDirectPrebuffer(index, dwellMs = 0) {
         const card = cardAt(action.index);
         if (!card || card._prebuffer) return;
         card._prebuffer = { pending: true };
+        liveCards.add(card);
     });
     directSession.note(index);
     directSession.sync({
@@ -1372,6 +1394,7 @@ function primeDirectPrebuffer(index, dwellMs = 0) {
             const card = cardAt(i);
             if (!card) return;
             card._prebuffer = slot || null;
+            if (slot) liveCards.add(card);
         },
     }).catch(() => {});
 }
@@ -1419,6 +1442,7 @@ function watchDirectCap(media, index) {
 // runs the load algorithm again with no source.
 function releaseMedia(media) {
     if (!media) return;
+    if (media.dataset) media.dataset.rewinding = '';
     media.onerror = null;
     if (!media.paused) media.pause();
     if (media.hasAttribute('src') || media.currentSrc) {
@@ -1461,6 +1485,7 @@ function stopCard(card) {
     if (overlay) overlay.style.display = '';
     const seek = card.querySelector('.video-seek');
     if (seek) seek.style.display = '';
+    liveCards.delete(card);
 }
 
 function stopAll() {
@@ -1476,18 +1501,24 @@ function stopAll() {
     directDwellIndex = -1;
     directDwellTimer = null;
     cancelCardFlush();
+    clearSingleTap();
     playToken += 1;
     activePlay = -1;
-    videoFeed.querySelectorAll('.video-card').forEach(stopCard);
+    [...liveCards].forEach(stopCard);
 }
 
 function showPlayIcon(index, isPaused, persistent) {
     const icon = document.getElementById(`playIcon-${index}`);
     if (!icon) return;
+    if (icon._hideTimer) clearTimeout(icon._hideTimer);
+    icon._hideTimer = null;
     icon.querySelector('i').className = isPaused ? 'fas fa-play' : 'fas fa-pause';
     icon.classList.add('visible');
     if (!persistent) {
-        setTimeout(() => icon.classList.remove('visible'), 600);
+        icon._hideTimer = setTimeout(() => {
+            icon.classList.remove('visible');
+            icon._hideTimer = null;
+        }, 600);
     }
 }
 
@@ -1599,6 +1630,7 @@ function bindSeekbar(card) {
         bar.classList.remove('dragging');
         card.classList.remove('seeking');
         lastTapTime = 0;
+        clearSingleTap();
         if (commit) seekMedia(media, Logic.clampSeekTime(time, mediaTiming(media)));
         renderSeek(card, mediaTiming(media));
     };
@@ -1607,6 +1639,7 @@ function bindSeekbar(card) {
         event.stopPropagation();
         // A tap on the bar never counts toward a double-tap like.
         lastTapTime = 0;
+        clearSingleTap();
         if (typeof event.button === 'number' && event.button > 0) return;
         const info = mediaTiming(media);
         if (!info.canSeek) return;
@@ -1818,6 +1851,7 @@ function playbackState() {
 }
 
 function mountEmbed(card, embedUrl) {
+    liveCards.add(card);
     const video = videos[Number(card.dataset.index)];
     const sourceId = video && sourceOf(video);
     const offset = Logic.startOffsetFor(playbackConfig, sourceId);
@@ -1989,7 +2023,9 @@ function mountFile(card, index, url, stallMs) {
         ? { timeout: PREFIX_START_TIMEOUT_MS, needFrames: true }
         : undefined);
     const playPromise = media.play();
-    if (playPromise) playPromise.catch(() => {});
+    if (playPromise) playPromise.catch((err) => {
+        if (err && err.name === 'NotAllowedError') showPlayIcon(index, true, true);
+    });
     return started;
 }
 
@@ -2370,6 +2406,8 @@ async function playCard(index) {
     const video = videos[index];
     if (!card || !video) return;
     if (activePlay === index) return;
+    liveCards.add(card);
+    if (index >= 1 && cardFlushTimer) flushCards();
     syncPlay = true;
     activePlay = index;
     const token = ++playToken;
@@ -2391,7 +2429,8 @@ async function playCard(index) {
         // backward swipe puts it in the window: it holds the full file (and
         // maybe an hls.js loader). It gets a fresh ~10 s prefix later.
         if (leftIndex !== index) stopCard(cardAt(leftIndex));
-        videoFeed.querySelectorAll('.video-card').forEach((other, otherIndex) => {
+        [...liveCards].forEach((other) => {
+            const otherIndex = Number(other.dataset.index);
             if (otherIndex === index) return;
             if (!isWarmAhead(other, otherIndex, index)) stopCard(other);
             else pauseRetainedCard(other);
@@ -2874,6 +2913,7 @@ function preloadCard(index, offset) {
     const video = videos[target];
     const card = cardAt(target);
     if (!video || !card) return;
+    liveCards.add(card);
     const sourceId = sourceOf(video);
     const forced = (playbackConfig.sources && playbackConfig.sources[sourceId]) || playbackConfig.mode || 'auto';
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
@@ -2915,10 +2955,15 @@ function preloadCard(index, offset) {
         prepareVideo(media);
         media.preload = Logic.preloadLevel(offset);
         card._warmUrl = playback.url;
+        liveCards.add(card);
         media.src = playback.url;
     }).catch(() => { /* the ladder resolves again when the card plays */ })
         .finally(() => {
             if (controller) aheadResolves.delete(controller);
+            const media = card.querySelector('video');
+            if (!card._warmUrl && !card._warmEmbed && !card._prebuffer && !card._hls
+                && !(media && (media.getAttribute('src') || media.currentSrc))
+                && activePlay !== target) liveCards.delete(card);
         });
 }
 
@@ -3067,51 +3112,24 @@ function updateAllMuteState() {
 }
 
 function bindEmbedShield(overlay) {
-    let startX = 0;
-    let startY = 0;
-    let lastY = 0;
-    let moved = false;
+    let down = null;
     overlay.addEventListener('pointerdown', (event) => {
         if (!overlay.closest('.embed-shield')) return;
-        startX = event.clientX;
-        startY = lastY = event.clientY;
-        moved = false;
-        overlay.setPointerCapture(event.pointerId);
-    });
-    overlay.addEventListener('pointermove', (event) => {
-        if (!overlay.closest('.embed-shield')) return;
-        // A sideways swipe (source switch) is not a tap on the player.
-        if (Math.abs(event.clientX - startX) > 10) moved = true;
-        const dy = event.clientY - lastY;
-        if (Math.abs(event.clientY - startY) > 10) {
-            moved = true;
-            videoFeed.scrollTop -= dy;
-            lastY = event.clientY;
-        }
+        down = { pointerId: event.pointerId, x: event.clientX, y: event.clientY };
     });
     overlay.addEventListener('pointerup', (event) => {
-        if (!overlay.closest('.embed-shield')) return;
-        try { overlay.releasePointerCapture(event.pointerId); } catch { /* already released */ }
-        if (moved) return;
-        overlay.style.pointerEvents = 'none';
-        const under = document.elementFromPoint(event.clientX, event.clientY);
-        overlay.style.pointerEvents = '';
-        if (under && under !== overlay) {
-            under.dispatchEvent(new MouseEvent('click', {
-                bubbles: true,
-                cancelable: true,
-                clientX: event.clientX,
-                clientY: event.clientY,
-                view: window,
-            }));
-        }
+        const start = down;
+        if (!start || event.pointerId !== start.pointerId) return;
+        down = null;
+        if (!overlay.closest('.embed-shield') || Math.hypot(event.clientX - start.x, event.clientY - start.y) >= 10) return;
+        const card = overlay.closest('.video-card');
+        if (!card) return;
+        card.classList.add('embed-interactive');
         noteVideoTap();
     });
-    overlay.addEventListener('wheel', (event) => {
-        if (!overlay.closest('.embed-shield')) return;
-        videoFeed.scrollTop += event.deltaY;
-        event.preventDefault();
-    }, { passive: false });
+    overlay.addEventListener('pointercancel', () => {
+        down = null;
+    });
 }
 
 // `cards`: only these (cards appended by the infinite scroll); default all.
@@ -3138,11 +3156,17 @@ function setupEventListeners(cards) {
             const swiped = overlay._tapMoved === true;
             overlay._tapMoved = false;
             if (card && card.classList.contains('embed-shield')) return;
+            if (swiped) {
+                lastTapTime = 0;
+                clearSingleTap();
+                return;
+            }
             if (!swiped) noteVideoTap();
             const now = Date.now();
             const index = Number(overlay.dataset.index);
-            if (now - lastTapTime < 400) {
+            if (lastTapTime && now - lastTapTime < DOUBLE_TAP_MS) {
                 lastTapTime = 0;
+                clearSingleTap();
                 const card = cardAt(index);
                 if (!card) return;
                 const heart = document.createElement('div');
@@ -3157,7 +3181,15 @@ function setupEventListeners(cards) {
                 return;
             }
             lastTapTime = now;
-            togglePlayPause(index);
+            clearSingleTap();
+            singleTapTimer = setTimeout(() => {
+                singleTapTimer = null;
+                if (lastTapTime === now) {
+                    lastTapTime = 0;
+                    clearSingleTap();
+                }
+                togglePlayPause(index);
+            }, DOUBLE_TAP_MS);
         });
     });
 
@@ -3187,10 +3219,27 @@ function setupEventListeners(cards) {
             if (navigator.share) {
                 try { await navigator.share({ title: sourceInfo(sourceOf(video)).name, url }); } catch { /* dismissed */ }
             } else {
-                await navigator.clipboard.writeText(url);
-                const label = button.querySelector('.btn-label');
-                label.textContent = 'コピー済';
-                setTimeout(() => { label.textContent = '共有'; }, 1500);
+                let copied = false;
+                try {
+                    if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') throw new Error('Clipboard unavailable');
+                    await navigator.clipboard.writeText(url);
+                    copied = true;
+                } catch {
+                    const textarea = document.createElement('textarea');
+                    textarea.value = url;
+                    textarea.setAttribute('readonly', '');
+                    textarea.style.position = 'fixed';
+                    textarea.style.opacity = '0';
+                    document.body.appendChild(textarea);
+                    textarea.select();
+                    try { copied = Boolean(document.execCommand('copy')); } catch { /* clipboard unavailable */ }
+                    textarea.remove();
+                }
+                if (copied) {
+                    const label = button.querySelector('.btn-label');
+                    label.textContent = 'コピー済';
+                    setTimeout(() => { label.textContent = '共有'; }, 1500);
+                }
             }
         });
     });
@@ -3363,6 +3412,7 @@ videoFeed.addEventListener('pointerup', (event) => {
     if (!direction) return;
     // A swipe never counts toward a double-tap like.
     lastTapTime = 0;
+    clearSingleTap();
     switchSourceBy(direction === 'next' ? 1 : -1);
 });
 videoFeed.addEventListener('pointercancel', () => {
@@ -3400,6 +3450,30 @@ function visibleSlideIndex(slides) {
     return best;
 }
 
+function handleFeedScrollEnd() {
+    if (cardNodes.length === 0) return;
+    const slides = feedSlides();
+    if (slides.length === 0) return;
+    const landed = slides[visibleSlideIndex(slides)];
+    if (!landed || landed.classList.contains('ad-card') || !landed.classList.contains('video-card')) return;
+    const landedIndex = Number(landed.dataset.index);
+    if (!Number.isInteger(landedIndex) || landedIndex < 0 || landedIndex >= cardNodes.length || landedIndex === activePlay) return;
+    playCard(landedIndex);
+    maybeLoadMore(landedIndex);
+}
+
+videoFeed.addEventListener('scrollend', handleFeedScrollEnd);
+if (!('onscrollend' in videoFeed)) {
+    let scrollEndTimer = null;
+    videoFeed.addEventListener('scroll', () => {
+        if (scrollEndTimer) clearTimeout(scrollEndTimer);
+        scrollEndTimer = setTimeout(() => {
+            scrollEndTimer = null;
+            handleFeedScrollEnd();
+        }, 140);
+    }, { passive: true });
+}
+
 function scrollFeedBy(direction) {
     try {
         const slides = feedSlides();
@@ -3425,6 +3499,7 @@ document.addEventListener('keydown', (event) => {
         switchSourceBy(event.key === 'ArrowLeft' ? -1 : 1);
         return;
     }
+    if (event.metaKey || event.ctrlKey || event.altKey || typingTarget(event.target)) return;
     if (event.key === 'ArrowDown' || event.key === 'j') {
         event.preventDefault();
         scrollFeedBy(1);
@@ -3465,19 +3540,19 @@ async function init() {
         playbackConfig = data.playback || playbackConfig;
         if (Logic.barSources(sources).length === 0) throw new Error('ソースがありません');
         const opened = readOpenVideo();
-        const stored = localStorage.getItem(STORAGE_SOURCE);
-        const explicit = localStorage.getItem(STORAGE_SOURCE_EXPLICIT) === '1';
+        const stored = readSetting(STORAGE_SOURCE);
+        const explicit = readSetting(STORAGE_SOURCE_EXPLICIT) === '1';
         const migrated = Logic.migrateSavedSource(stored, explicit);
         let saved = migrated.id;
         // Pornhub saved only because it used to be the automatic feed.
         if (migrated.clear) {
-            localStorage.removeItem(STORAGE_SOURCE);
+            try { localStorage.removeItem(STORAGE_SOURCE); } catch { /* ignore */ }
             saved = '';
         }
         // A source the server no longer has (a removed adapter) or has
         // disabled is forgotten, so this browser opens on the default.
         if (saved && !sources.some((source) => source.id === saved && source.enabled !== false)) {
-            localStorage.removeItem(STORAGE_SOURCE);
+            try { localStorage.removeItem(STORAGE_SOURCE); } catch { /* ignore */ }
             saved = '';
         }
         // A source hidden in config/sources.json is not offered, even if it
